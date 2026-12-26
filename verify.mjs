@@ -1,0 +1,480 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { strFromU8, unzipSync } from 'fflate';
+import { chromium } from 'playwright-core';
+
+const project = dirname(fileURLToPath(import.meta.url));
+// 默认只模拟公开的页面接口。传入宿主目录时用实际 host.html 和 sdk.js 重跑同一组用例。
+function testSdk() {
+  let resolveReady;
+  const ready = new Promise(resolve => { resolveReady = resolve; });
+  const pending = new Map();
+  let nextId = 0;
+  window.addEventListener('message', ({ source, data }) => {
+    if (source !== parent) return;
+    if (data.theme) {
+      const root = document.documentElement;
+      root.lang = data.theme.lang;
+      root.style.colorScheme = data.theme.mode;
+      for (const [key, value] of Object.entries(data.theme.css)) {
+        root.style.setProperty('--ln-' + key, value);
+      }
+      resolveReady();
+      window.dispatchEvent(new Event('lionote-theme'));
+      return;
+    }
+    const request = pending.get(data.id);
+    if (!request) return;
+    pending.delete(data.id);
+    if (data.error) request.reject(Object.assign(new Error(data.error), { code: data.code }));
+    else request.resolve(data.value);
+  });
+  window.lionote = {
+    ready,
+    async call(method, value = null) {
+      await ready;
+      return new Promise((resolve, reject) => {
+        const id = ++nextId;
+        pending.set(id, { resolve, reject });
+        parent.postMessage({ id, method, value }, '*');
+      });
+    },
+  };
+}
+
+function testHost() {
+  const frame = document.querySelector('iframe');
+  window.applyPluginTheme = theme => frame.contentWindow.postMessage({ theme }, '*');
+  window.mountPlugin = async (html, token, theme) => {
+    await window.invoke('lionotePage', token, '@ready');
+    window.addEventListener('message', async ({ source, data }) => {
+      if (source !== frame.contentWindow) return;
+      const result = await window.invoke('lionotePage', token, data.method, data.value);
+      source.postMessage({ id: data.id, ...result }, '*');
+    });
+    frame.onload = () => window.applyPluginTheme(theme);
+    frame.srcdoc = html;
+  };
+}
+
+const hostDirectory = process.argv[2] && resolve(process.argv[2]);
+const host = hostDirectory
+  ? readFileSync(join(hostDirectory, 'host.html'), 'utf8')
+  : `<!doctype html><iframe sandbox="allow-scripts" style="border:0;width:100%;height:95vh"></iframe><script>(${testHost})();</script>`;
+const sdk = hostDirectory ? readFileSync(join(hostDirectory, 'sdk.js'), 'utf8') : `(${testSdk})();`;
+const zipManifest = JSON.parse(readFileSync(join(project, 'manifest.json'), 'utf8'));
+const archive = unzipSync(readFileSync(join(project, `${zipManifest.id}-${zipManifest.version}.zip`)));
+const manifest = JSON.parse(strFromU8(archive['manifest.json']));
+assert.deepEqual(manifest, zipManifest);
+assert.equal(manifest.id, 'studio.project-board');
+assert.equal(manifest.network.enabled, false);
+assert.equal(manifest.contributions[0].slot, 'home.bottomMenu');
+const pageHtml = strFromU8(archive[manifest.views[0].entry]).replace('<head>', '<head><script>' + sdk + '</script>');
+
+const noteId = number => `91af06a8-08e9-471b-8edc-${String(number).padStart(12, '0')}`;
+const linkedOriginal = noteId(1);
+const linkedLater = noteId(206);
+const pickedId = noteId(207);
+const existingCards = [{ id: 'old-card', title: '旧卡片', details: '保留说明', noteId: linkedOriginal }];
+const legacyBoard = { id: 'legacy-board', title: '已有项目', columns: [
+  { id: 'old-todo', title: '待做', cards: existingCards },
+  { id: 'old-done', title: '完成', cards: [] },
+] };
+const largeBoard = { id: 'large-board', title: '大量关联', columns: [{
+  id: 'large-column', title: '归档', cards: [
+    { id: 'duplicate-a', title: '重复编号甲', noteId: linkedOriginal },
+    ...Array.from({ length: 205 }, (_, index) => ({ id: `history-${index}`, title: `归档卡片 ${index}`, noteId: noteId(index + 2) })),
+    { id: 'duplicate-b', title: '重复编号乙', noteId: linkedOriginal },
+  ],
+}] };
+
+const theme = { lang: 'zh-CN', mode: 'light', css: {
+  bg: '#ffffff', panel: '#f0f0f0', text: '#252525', accent: '#447788', border: '#999999', size: '14px', font: 'Arial',
+} };
+const method = name => calls.filter(call => call.method === name);
+const calls = [];
+let storage = null;
+let storageRevision = 0;
+let failNextWrite = false;
+let failNextRead = false;
+let unsupportedNextRead = false;
+// 与 plugin_web_page.dart 桥接后的错误一致。
+const installedFailure = { error: '操作未完成，请检查当前内容后重试。', code: 'OPERATION_FAILED' };
+const trialConflict = { error: '插件数据已更新，请重新读取', code: 'OPERATION_REJECTED' };
+let pickerResult = null;
+let failNextTitles = false;
+let openedNote;
+const titles = new Map([
+  [linkedOriginal, '研发 <路线图>'],
+  [linkedLater, '第二批笔记标题'],
+  [pickedId, '来自笔记选择器'],
+]);
+
+const browser = await chromium.launch({
+  channel: process.env.PLUGIN_TEST_BROWSER ?? 'chrome',
+  headless: true,
+});
+try {
+  const context = await browser.newContext({ offline: true });
+  const httpRequests = [];
+  context.on('request', request => {
+    if (/^https?:/.test(request.url())) httpRequests.push(request.url());
+  });
+  context.on('websocket', socket => httpRequests.push(socket.url()));
+  const browserErrors = [];
+  async function createWindow(conflictError = installedFailure) {
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    page.on('framenavigated', frame => { if (frame.url().startsWith('lionote:')) browserErrors.push(frame.url()); });
+    page.on('pageerror', error => browserErrors.push(error.message));
+    page.on('console', msg => { if (msg.type() === 'error') browserErrors.push(msg.text()); });
+    let readRevision;
+    let pendingTitleRequest = false;
+    await page.exposeFunction('invoke', async (handler, token, name, value) => {
+      assert.equal(handler, 'lionotePage');
+      assert.equal(token, 'project-board-test');
+      if (name === '@ready') {
+        readRevision = undefined;
+        return { value: null };
+      }
+      assert.ok(manifest.permissions.includes(name), `未声明的调用：${name}`);
+      calls.push({ method: name, value });
+      switch (name) {
+        case 'storage.read':
+          if (failNextRead) {
+            failNextRead = false;
+            return installedFailure;
+          }
+          readRevision = storageRevision;
+          if (unsupportedNextRead) {
+            unsupportedNextRead = false;
+            return { value: { version: 2, boards: [] } };
+          }
+          return { value: storage };
+        case 'storage.write':
+          assert.notEqual(readRevision, undefined, '写入前必须成功读取');
+          if (readRevision !== storageRevision) return conflictError;
+          if (failNextWrite) {
+            failNextWrite = false;
+            return installedFailure;
+          }
+          storage = value;
+          readRevision = ++storageRevision;
+          return { value: null };
+        case 'notes.linkTitles': {
+          assert.equal(pendingTitleRequest, false, '笔记标题查询必须串行');
+          assert.ok(value.length <= 200, '每次最多查询 200 个编号');
+          pendingTitleRequest = true;
+          await new Promise(done => setTimeout(done, 25));
+          pendingTitleRequest = false;
+          if (failNextTitles) {
+            failNextTitles = false;
+            return installedFailure;
+          }
+          return { value: Object.fromEntries(value.filter(id => titles.has(id)).map(id => [id, titles.get(id)])) };
+        }
+        case 'notes.pick':
+          return { value: pickerResult };
+        case 'notes.open':
+          if (!titles.has(value)) return installedFailure;
+          openedNote = value;
+          return { value: null };
+        default:
+          throw new Error(`未覆盖的调用：${name}`);
+      }
+    });
+    return page;
+  }
+
+  const page = await createWindow();
+  async function open(page, readyButton = '新建看板') {
+    await page.goto('data:text/html;base64,' + Buffer.from(host).toString('base64'));
+    await page.evaluate(({ html, theme }) => {
+      window.flutter_inappwebview = { callHandler: window.invoke };
+      window.mountPlugin(html, 'project-board-test', theme);
+    }, { html: pageHtml, theme });
+    const frame = page.frameLocator('iframe');
+    await button(frame, readyButton).waitFor();
+    return frame;
+  }
+
+  async function waitForNote(id) {
+    for (let attempt = 0; attempt < 80 && openedNote !== id; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(openedNote, id);
+  }
+
+  const button = (frame, name) => frame.getByRole('button', { name, exact: true });
+  const lane = (frame, index) => frame.locator('#board .board-lane').nth(index);
+  const changeBoard = (frame, title) => frame.getByLabel('选择看板').selectOption({ label: title });
+  const cardWithTitle = (frame, title) => frame.locator('.board-card').filter({ hasText: title });
+  const reloadDraft = '放弃草稿并读取最新版';
+
+  async function addCard(frame, title, action) {
+    await frame.locator('button[title="添加卡片"]').first().click();
+    await frame.getByLabel('标题', { exact: true }).fill(title);
+    if (action) await frame.getByLabel('操作').selectOption({ label: action });
+    await button(frame, '确定').click();
+  }
+
+  async function dragCard(frame, title, destination) {
+    await cardWithTitle(frame, title).dragTo(lane(frame, destination));
+  }
+
+  // 启动时读取失败或数据版本过新，都不能误把已有数据当空看板覆盖。
+  failNextRead = true;
+  let frame = await open(page, '重试读取');
+  assert.equal(await button(frame, '新建看板').count(), 0);
+  unsupportedNextRead = true;
+  await button(frame, '重试读取').click();
+  await frame.getByRole('alert').filter({ hasText: '看板格式不受支持' }).waitFor();
+  await button(frame, '重试读取').click();
+  await button(frame, '新建看板').waitFor();
+  assert.equal(method('storage.read').length, 3);
+  assert.equal(method('storage.write').length, 0);
+  assert.equal(method('notes.linkTitles').length, 0);
+  assert.equal(await lane(frame, 0).count(), 0);
+  await button(frame, '新建看板').click();
+  await frame.getByLabel('名称', { exact: true }).fill('   ');
+  await button(frame, '确定').click();
+  await frame.locator('dialog [role="alert"]').waitFor();
+  assert.equal(method('storage.write').length, 0);
+  await frame.getByLabel('名称', { exact: true }).fill('首个看板');
+  await button(frame, '确定').click();
+  await lane(frame, 2).waitFor();
+  assert.deepEqual(storage.boards[0].columns.map(column => column.cards), [[], [], []]);
+
+  // 看板的扩展字段也计入总字节数，中文输入用 UTF-8 长度计算。
+  storage.extra = 'a'.repeat(4 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(storage)) - 500);
+  storageRevision++;
+  frame = await open(page);
+  const writesBeforeLargeCard = method('storage.write').length;
+  await addCard(frame, '大卡片');
+  await cardWithTitle(frame, '大卡片').waitFor();
+  await cardWithTitle(frame, '大卡片').click();
+  const details = frame.getByLabel('说明', { exact: true });
+  await details.fill('中'.repeat(200));
+  await button(frame, '确定').click();
+  await frame.locator('dialog [role="alert"]').filter({ hasText: '4 MiB' }).waitFor();
+  assert.equal(await details.inputValue(), '中'.repeat(200));
+  assert.equal(method('storage.write').length, writesBeforeLargeCard + 1);
+  await details.fill('缩减说明');
+  await button(frame, '确定').click();
+  await cardWithTitle(frame, '缩减说明').waitFor();
+  assert.equal(storage.boards[0].columns[0].cards[0].details, '缩减说明');
+
+  storage = structuredClone({ version: 1, boards: [legacyBoard, largeBoard] });
+  storageRevision++;
+  frame = await open(page);
+  await frame.getByRole('link', { name: '研发 <路线图>', exact: true }).waitFor();
+  const titleBatches = method('notes.linkTitles').map(call => call.value);
+  assert.deepEqual(titleBatches.map(batch => batch.length), [200, 6]);
+  const requestedIds = titleBatches.flat();
+  assert.equal(requestedIds.length, new Set(requestedIds).size);
+  assert.equal(requestedIds[0], linkedOriginal);
+  assert.equal(titleBatches[1].at(-1), linkedLater);
+  const originalLink = frame.getByRole('link', { name: '研发 <路线图>', exact: true });
+  assert.equal(await originalLink.getAttribute('href'), null);
+  await originalLink.click();
+  await waitForNote(linkedOriginal);
+  await changeBoard(frame, '大量关联');
+  await frame.getByRole('link', { name: '第二批笔记标题', exact: true }).waitFor();
+
+  await button(frame, '新建看板').click();
+  await frame.getByLabel('名称', { exact: true }).fill('发布 <2026>');
+  await button(frame, '确定').click();
+  await lane(frame, 2).waitFor();
+  const storedWithNewBoard = structuredClone(storage);
+  assert.equal(storedWithNewBoard.boards.at(-1).title, '发布 <2026>');
+  const beforeWrite = method('storage.write').length;
+  const readsBeforeRetry = method('storage.read').length;
+  failNextWrite = true;
+  await addCard(frame, '中文草稿 <说明>');
+  await frame.getByRole('alert').filter({ hasText: '保存失败，已保留看板草稿。' }).waitFor();
+  await lane(frame, 0).getByText('中文草稿 <说明>', { exact: true }).waitFor();
+  assert.equal(await frame.locator('#content').evaluate(el => el.inert), true);
+  assert.deepEqual(storage, storedWithNewBoard);
+  await button(frame, '重试保存').click();
+  await frame.getByRole('combobox', { name: '选择看板' }).waitFor();
+  const draftWrites = method('storage.write').slice(beforeWrite);
+  assert.equal(draftWrites.length, 2);
+  assert.deepEqual(draftWrites[0].value, draftWrites[1].value);
+  assert.equal(method('storage.read').length, readsBeforeRetry);
+  assert.equal(await frame.locator('#content').evaluate(el => el.inert), false);
+  const afterRetry = structuredClone(storage);
+  assert.deepEqual(storage.boards[0], legacyBoard);
+  assert.deepEqual(storage.boards[1], largeBoard);
+  assert.equal(afterRetry.boards.at(-1).columns[0].cards[0].title, '中文草稿 <说明>');
+
+  failNextWrite = true;
+  await dragCard(frame, '中文草稿 <说明>', 1);
+  await frame.getByRole('alert').filter({ hasText: '保存失败' }).waitFor();
+  await lane(frame, 1).getByText('中文草稿 <说明>').waitFor();
+  assert.deepEqual(storage, afterRetry);
+  await button(frame, reloadDraft).click();
+  await lane(frame, 0).getByText('中文草稿 <说明>').waitFor();
+  await dragCard(frame, '中文草稿 <说明>', 1);
+  await lane(frame, 1).getByText('中文草稿 <说明>').waitFor();
+  assert.equal(storage.boards.at(-1).columns[1].cards[0].title, '中文草稿 <说明>');
+
+  // 同列把末张卡片拖到第一张之前，再通过移动对话框调整位置。
+  await addCard(frame, '排序甲');
+  await cardWithTitle(frame, '排序甲').waitFor();
+  await addCard(frame, '排序乙');
+  await cardWithTitle(frame, '排序乙').waitFor();
+  await cardWithTitle(frame, '排序乙').dragTo(cardWithTitle(frame, '排序甲'), {
+    targetPosition: { x: 20, y: 5 },
+  });
+  const firstTitle = lane(frame, 0).locator('.board-card strong').first();
+  await firstTitle.filter({ hasText: '排序乙' }).waitFor();
+  assert.deepEqual(storage.boards.at(-1).columns[0].cards.map(card => card.title), ['排序乙', '排序甲']);
+  await button(frame, '移动卡片 排序乙').click();
+  await frame.getByLabel('目标列').selectOption({ index: 2 });
+  await button(frame, '移动').click();
+  await cardWithTitle(lane(frame, 2), '排序乙').waitFor();
+  assert.equal(storage.boards.at(-1).columns[2].cards[0].title, '排序乙');
+  await dragCard(frame, '排序甲', 2);
+  await cardWithTitle(lane(frame, 2), '排序甲').waitFor();
+  assert.equal(storage.boards.at(-1).columns[0].cards.length, 0);
+
+  const writesBeforePicker = method('storage.write').length;
+  await frame.locator('button[title="添加卡片"]').first().click();
+  await frame.getByLabel('标题', { exact: true }).fill('带关联笔记的卡片');
+  await frame.getByLabel('说明', { exact: true }).fill('保留输入 <2026>');
+  await frame.getByLabel('操作').selectOption({ label: '保存并关联笔记' });
+  await button(frame, '确定').click();
+  await frame.locator('dialog form:not([inert])').waitFor();
+  assert.equal(await frame.getByLabel('标题', { exact: true }).inputValue(), '带关联笔记的卡片');
+  assert.equal(await frame.getByLabel('操作').inputValue(), 'pick');
+  assert.equal(await frame.getByLabel('说明', { exact: true }).inputValue(), '保留输入 <2026>');
+  assert.equal(method('notes.pick').length, 1);
+  assert.equal(method('storage.write').length, writesBeforePicker);
+  pickerResult = pickedId;
+  await button(frame, '确定').click();
+  const newLink = frame.getByRole('link', { name: '来自笔记选择器', exact: true });
+  await newLink.waitFor();
+  assert.equal(await newLink.getAttribute('href'), null);
+  await newLink.click();
+  await waitForNote(pickedId);
+  assert.equal(storage.boards.at(-1).columns[0].cards[0].noteId, pickedId);
+  assert.deepEqual(storage.boards[0], legacyBoard);
+  assert.deepEqual(storage.boards[1], largeBoard);
+
+  titles.set(linkedOriginal, '改名后的原关联');
+  frame = await open(page);
+  await frame.getByRole('link', { name: '改名后的原关联', exact: true }).waitFor();
+  await changeBoard(frame, '发布 <2026>');
+  await lane(frame, 0).getByRole('link', { name: '来自笔记选择器', exact: true }).waitFor();
+  await lane(frame, 1).getByText('中文草稿 <说明>').waitFor();
+  await page.evaluate(theme => window.applyPluginTheme(theme), { ...theme, mode: 'dark', css: {
+    ...theme.css, bg: '#151515', panel: '#323232', text: '#eeeeee', size: '18px',
+  } });
+  const appearance = await frame.locator('body').evaluate(el => new Promise((done, reject) => {
+    setTimeout(() => reject(new Error('主题更新超时')), 4000);
+    function measure() {
+      const css = getComputedStyle(el);
+      if (css.backgroundColor !== 'rgb(21, 21, 21)') return requestAnimationFrame(measure);
+      done([css.backgroundColor, css.color, css.fontSize, isSecureContext]);
+    }
+    measure();
+  }));
+  assert.deepEqual(appearance, ['rgb(21, 21, 21)', 'rgb(238, 238, 238)', '18px', false]);
+
+  // 标题读取失败时和用户撤销授权后都应隐藏旧标题，卡片本身仍可编辑。
+  const beforeRefresh = method('storage.write').length;
+  failNextTitles = true;
+  await button(frame, '刷新笔记标题').click();
+  await newLink.waitFor({ state: 'hidden' });
+  await button(frame, '刷新笔记标题').click();
+  await newLink.waitFor();
+  titles.delete(pickedId);
+  await button(frame, '刷新笔记标题').click();
+  await newLink.waitFor({ state: 'hidden' });
+  assert.equal(method('storage.write').length, beforeRefresh);
+  assert.equal(storage.boards.at(-1).columns[0].cards[0].noteId, pickedId);
+  await cardWithTitle(frame, '带关联笔记的卡片').click();
+  await frame.getByLabel('操作').waitFor();
+  assert.equal(await frame.getByRole('option', { name: '打开关联笔记', exact: true }).count(), 0);
+  await frame.getByLabel('操作').selectOption({ label: '取消关联' });
+  await button(frame, '确定').click();
+  await frame.locator('dialog').waitFor({ state: 'hidden' });
+  await button(frame, '刷新笔记标题').waitFor();
+  assert.ok(!storage.boards.at(-1).columns[0].cards[0].noteId);
+  assert.equal(storage.boards.at(-1).columns[0].cards[0].details, '保留输入 <2026>');
+
+  const peerPage = await createWindow();
+  let peer = await open(peerPage);
+  await changeBoard(peer, '发布 <2026>');
+  await addCard(peer, '第二个窗口已保存的卡片');
+  await cardWithTitle(peer, '第二个窗口已保存的卡片').waitFor();
+  const peerSnapshot = structuredClone(storage);
+  const readsBeforeConflict = method('storage.read').length;
+  const writesBeforeConflict = method('storage.write').length;
+  const firstWindowCard = '第一个窗口的卡片';
+  await addCard(frame, firstWindowCard);
+  const saveFailure = frame.getByRole('alert').filter({ hasText: installedFailure.error });
+  await saveFailure.waitFor();
+  await cardWithTitle(frame, firstWindowCard).waitFor();
+  assert.deepEqual(storage, peerSnapshot);
+  await button(frame, '重试保存').click();
+  await saveFailure.waitFor();
+  const rejectedWrites = method('storage.write').slice(writesBeforeConflict);
+  assert.equal(rejectedWrites.length, 2);
+  assert.deepEqual(rejectedWrites[0].value, rejectedWrites[1].value);
+  assert.equal(method('storage.read').length, readsBeforeConflict);
+  assert.deepEqual(storage, peerSnapshot);
+
+  failNextRead = true;
+  await button(frame, reloadDraft).click();
+  await frame.getByRole('alert').filter({ hasText: '读取最新版失败，已保留看板草稿。' }).waitFor();
+  await cardWithTitle(frame, firstWindowCard).waitFor();
+  assert.equal(await frame.locator('#content').evaluate(el => el.inert), true);
+  assert.equal(await button(frame, '重试保存').count(), 0);
+  assert.deepEqual(storage, peerSnapshot);
+
+  unsupportedNextRead = true;
+  await button(frame, reloadDraft).click();
+  await frame.getByRole('alert').filter({ hasText: '看板格式不受支持' }).waitFor();
+  await cardWithTitle(frame, firstWindowCard).waitFor();
+  assert.equal(await button(frame, '重试保存').count(), 0);
+  await button(frame, reloadDraft).click();
+  await cardWithTitle(frame, '第二个窗口已保存的卡片').waitFor();
+  assert.equal(await cardWithTitle(frame, firstWindowCard).count(), 0);
+  assert.equal(await frame.getByRole('alert').textContent(), '');
+  assert.equal(method('storage.read').length, readsBeforeConflict + 3);
+  assert.equal(method('storage.write').length, writesBeforeConflict + 2);
+  assert.deepEqual(storage, peerSnapshot);
+
+  await addCard(frame, firstWindowCard);
+  await cardWithTitle(frame, firstWindowCard).waitFor();
+  const latestCards = storage.boards.at(-1).columns[0].cards;
+  assert.deepEqual(latestCards.slice(0, -1), peerSnapshot.boards.at(-1).columns[0].cards);
+  assert.equal(latestCards.at(-1).title, firstWindowCard);
+  peer = await open(peerPage);
+  await changeBoard(peer, '发布 <2026>');
+  await cardWithTitle(peer, '第二个窗口已保存的卡片').waitFor();
+  await cardWithTitle(peer, firstWindowCard).waitFor();
+
+  const trialPage = await createWindow(trialConflict);
+  const trial = await open(trialPage);
+  await changeBoard(trial, '发布 <2026>');
+  await addCard(frame, '第二次更新后的卡片');
+  await cardWithTitle(frame, '第二次更新后的卡片').waitFor();
+  await addCard(trial, '试用窗口的草稿');
+  await trial.getByRole('alert').filter({ hasText: '看板数据已有更新，已保留草稿。' }).waitFor();
+  await cardWithTitle(trial, '试用窗口的草稿').waitFor();
+  assert.equal(await button(trial, '重试保存').count(), 0);
+  await button(trial, reloadDraft).click();
+  await cardWithTitle(trial, '第二次更新后的卡片').waitFor();
+  assert.equal(await cardWithTitle(trial, '试用窗口的草稿').count(), 0);
+
+  assert.deepEqual([...new Set(calls.map(call => call.method))].sort(), [...manifest.permissions].sort());
+  assert.deepEqual(browserErrors, []);
+  assert.deepEqual(httpRequests, []);
+  console.log('通过：关联标题去重及顺序分批（200 + 6）、普通保存失败原快照重试、正式安装及隔离试用冲突、重读失败及格式不支持时保留草稿、重读后重新保存且保留两个窗口的已保存修改、空数据建板、4 MiB 字节限制、启动重读、同列排序、跨列拖卡、移动对话框、旧数据保存、取消选择保留输入、标题刷新和撤销关联、笔记关联和打开、关页重开、深色主题、无 HTTP/HTTPS 请求。');
+} finally {
+  await browser.close();
+}
