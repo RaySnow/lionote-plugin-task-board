@@ -338,8 +338,8 @@ textarea { min-height: 4.65em; resize: vertical; }
   box-shadow: 0 1px 3px color-mix(in srgb, var(--ink) 4%, transparent);
   user-select: none;
 }
-.board-item + .board-item { margin-top: 8px; }
-.board-item:hover, .board-item:focus-within {
+.board-lane > :is(.board-item, .drop-slot) + * { margin-top: 8px; }
+.board-item:not(.is-dragging):is(:hover, :focus-within) {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
 }
 .board-item button:focus-visible { outline-offset: -2px; }
@@ -432,26 +432,33 @@ textarea { min-height: 4.65em; resize: vertical; }
   inset: 0 auto auto 0;
   z-index: 20;
   pointer-events: none;
-  box-shadow: var(--shadow);
-  border-color: var(--accent);
-  opacity: .94;
+  box-shadow: 0 8px 20px -4px #07122626, 0 3px 6px -2px #0712261a;
+  border-color: color-mix(in srgb, var(--ink) 12%, var(--paper));
 }
 .dragging, .dragging * { cursor: grabbing; }
 .is-dragging { opacity: .35; }
-.board-column:has(.is-target) { box-shadow: inset 0 0 0 2px var(--accent); background: var(--tint); }
-.insert-before::before, .at-end .board-item:last-child::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  height: 3px;
-  border-radius: 3px;
-  background: var(--accent);
+.is-dragging .board-move { visibility: hidden; }
+.dragging .board-lane { overflow-anchor: none; }
+.is-target > .quick-add { display: none; }
+.drop-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--tone) 8%, var(--column));
+  border: 1px dashed color-mix(in srgb, var(--tone) 68%, var(--column));
+  border-radius: 6px;
   pointer-events: none;
 }
-.insert-before::before { top: calc(-.23rem - 2px); }
-.at-end .board-item:last-child::after { bottom: calc(-.23rem - 2px); }
-.board-lane.is-target:empty::before { color: var(--link); border-color: currentColor; }
+.drop-slot span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--body-size);
+  font-weight: 500;
+  color: color-mix(in srgb, var(--tone) 40%, var(--ink));
+}
+.drop-slot svg { color: var(--tone); }
+.drop-slot .covered { visibility: hidden; }
 
 @media (any-pointer: coarse) {
   button.icon-button { min-width: 2.6em; min-height: 2.6em; }

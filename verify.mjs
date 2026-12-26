@@ -649,8 +649,20 @@ try {
   await cardWithTitle(frame, '末尾项').dragTo(cardWithTitle(frame, '旧卡片'), { targetPosition: { x: 12, y: 3 } });
   await lane(frame, 0).locator('.board-card strong').first().filter({ hasText: '末尾项' }).waitFor();
   assert.deepEqual(storage.boards[0].columns[0].cards.map(card => card.title), ['末尾项', '旧卡片', '隐藏项']);
-  await dragCard(frame, '旧卡片', 1);
+  // 筛选后的空列没有快速添加按钮，占位仍应对齐首张卡片。
+  const filteredCard = await cardWithTitle(frame, '旧卡片').boundingBox();
+  const filteredLane = await lane(frame, 1).boundingBox();
+  await page.mouse.move(filteredCard.x + 20, filteredCard.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(filteredLane.x + 40, filteredLane.y + 120);
+  const filteredSlot = await lane(frame, 1).locator('.drop-slot').boundingBox();
+  await page.mouse.up();
   await cardWithTitle(lane(frame, 1), '旧卡片').waitFor();
+  // 完成列会收起逾期提示，落下后卡片高度随内容变化。
+  const filteredResult = await lane(frame, 1).locator('.board-item').boundingBox();
+  assert.equal(filteredResult.y, filteredSlot.y);
+  assert.equal(filteredResult.x, filteredSlot.x);
+  assert.equal(filteredResult.width, filteredSlot.width);
   assert.equal((await frame.locator('.board-progress').innerText()).replace(/\s/g, ''), '1/3');
   assert.deepEqual(storage.boards[0].columns[1].cards, [enriched]);
   // 旧列未记录状态，按标题识别。移动到完成列只改变展示，保存的截止日期仍在。
@@ -772,6 +784,10 @@ try {
   await frame.getByRole('option', { name: '重命名项目' }).waitFor({ state: 'detached' });
   assert.deepEqual(storage.boards, otherBoards);
 
+  // 关闭冲突测试窗口，避免 Chrome 将后台页面的拖动动画降到每秒一帧。
+  await peerPage.close();
+  await trialPage.close();
+  await page.bringToFront();
   await page.setViewportSize({ width: 380, height: 640 });
   const insets = { 'page-title-inset': '112px', 'page-close-inset': '52px', 'page-header-height': '44px' };
   frame = await open(page, 'More actions', { ...theme, lang: 'en-US', mode: 'dark', css: {
@@ -795,6 +811,27 @@ try {
     return rect.left >= 0 && rect.right <= innerWidth && el.scrollWidth <= el.clientWidth;
   }));
   await button(frame, 'Cancel').click();
+
+  // 按住右边缘不再移动，指针下方经过列间空隙时仍应继续滚动。
+  const narrowBoard = frame.locator('#board');
+  await narrowBoard.evaluate(board => { board.scrollLeft = 0; });
+  const bounds = await narrowBoard.boundingBox();
+  await lane(frame, 0).locator('.board-card').first().hover({ position: { x: 20, y: 20 } });
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + 80, bounds.y + 180);
+  await frame.locator('.drag-preview').waitFor();
+  await page.mouse.move(bounds.x + bounds.width - 22, bounds.y + 180);
+  await narrowBoard.evaluate(async board => {
+    const deadline = performance.now() + 5000;
+    while (board.scrollLeft + board.clientWidth < board.scrollWidth - 1) {
+      if (performance.now() > deadline) throw Error('拖动到右边缘后未能持续滚动到最后一列 ' +
+        board.scrollLeft + '/' + (board.scrollWidth - board.clientWidth));
+      await new Promise(requestAnimationFrame);
+    }
+  });
+  await lane(frame, 2).locator('.drop-slot').waitFor();
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
 
   // 用真实宿主的配色和字号检查默认桌面密度。大字模式独立检查缩放和滚动。
   const light = { ...theme, css: {
@@ -891,28 +928,82 @@ try {
   await button(frame, '取消').click();
 
   // 列底留白与页面同色，并且可直接接收拖放。取样点远离列头、按钮和滚动边界。
-  const dropPoint = await column(frame, 1).evaluate(el => {
-    const bounds = el.getBoundingClientRect();
-    const point = { x: bounds.left + bounds.width / 2, y: innerHeight - 96 };
-    let hit = document.elementFromPoint(point.x, point.y);
-    while (hit && hit !== document.body) {
-      const css = getComputedStyle(hit);
-      if (css.backgroundColor !== 'rgba(0, 0, 0, 0)') {
-        if (css.backgroundColor !== getComputedStyle(document.body).backgroundColor) {
-          throw Error('空列底部存在整高色块：' + css.backgroundColor);
+  function checkBlankArea() {
+    return column(frame, 1).evaluate(el => {
+      const bounds = el.getBoundingClientRect();
+      const point = { x: bounds.left + bounds.width / 2, y: innerHeight - 96 };
+      let hit = document.elementFromPoint(point.x, point.y);
+      while (hit && hit !== document.body) {
+        const css = getComputedStyle(hit);
+        if (css.backgroundColor !== 'rgba(0, 0, 0, 0)') {
+          if (css.backgroundColor !== getComputedStyle(document.body).backgroundColor) {
+            throw Error('空列底部存在整高色块：' + css.backgroundColor);
+          }
+          break;
         }
-        break;
+        hit = hit.parentElement;
       }
-      hit = hit.parentElement;
-    }
-    return point;
-  });
-  const start = await sampleCard.boundingBox();
-  await page.mouse.move(start.x + 20, start.y + 20);
-  await page.mouse.down();
+      return point;
+    });
+  }
+  const dropPoint = await checkBlankArea();
+  const sampleItem = frame.locator('.board-item').filter({ hasText: sample.title });
+  const start = await sampleItem.boundingBox();
+  const slot = frame.locator('.drop-slot');
+  const preview = frame.locator('.drag-preview');
+  const writesBeforeDrag = method('storage.write').length;
+  async function grabSample() {
+    await page.mouse.move(start.x + 20, start.y + 20);
+    await page.mouse.down();
+    await page.mouse.move(start.x + 30, start.y + 20);
+    await frame.locator('.board-item.is-dragging').waitFor();
+    assert.equal(await slot.count(), 0, '原位置无需额外占位');
+  }
+  async function checkDragEnded() {
+    assert.equal(await frame.locator('.drop-slot, .drag-preview, .is-target, .is-dragging, .dragging').count(), 0);
+    assert.equal(await frame.getByRole('dialog').count(), 0);
+  }
+  await grabSample();
+  assert.equal(await sampleItem.locator('.board-move').isVisible(), false);
+  await page.mouse.up();
+  await checkDragEnded();
+  assert.equal(method('storage.write').length, writesBeforeDrag);
+
+  await grabSample();
+  const next = await cardWithTitle(lane(frame, 0), '提交审核').boundingBox();
+  await page.mouse.move(next.x + 40, next.y + next.height - 4);
+  assert.equal(await slot.evaluate(el => el.previousElementSibling.textContent.includes('提交审核')), true);
+  assert.equal(await slot.innerText(), '');
+  await page.mouse.move(dropPoint.x, dropPoint.y);
+  await lane(frame, 1).locator('.drop-slot svg').waitFor();
+  assert.equal((await slot.innerText()).trim(), '松开放置');
+  assert.equal(await lane(frame, 1).locator('.quick-add').isVisible(), false);
+  assert.ok(await lane(frame, 2).locator('.quick-add').isVisible());
+  assert.equal(await preview.locator('.board-move').count(), 0);
+  assert.ok(await preview.locator('.priority svg').isVisible());
+  assert.ok(await preview.evaluate(el => new DOMMatrix(getComputedStyle(el).transform).b === 0));
+  await checkBlankArea();
+  const hint = await slot.locator('span').boundingBox();
+  await page.mouse.move(hint.x, hint.y);
+  assert.equal(await slot.locator('span').isVisible(), false, '浮卡遮挡提示时隐藏文字');
+  await page.keyboard.press('Escape');
+  await checkDragEnded();
+  assert.ok(await lane(frame, 1).locator('.quick-add').isVisible());
+  await page.mouse.up();
+  assert.equal(method('storage.write').length, writesBeforeDrag);
+  assert.deepEqual(await sampleItem.boundingBox(), start);
+
+  await grabSample();
   await page.mouse.move(dropPoint.x, dropPoint.y, { steps: 10 });
+  const placement = await lane(frame, 1).locator('.drop-slot').boundingBox();
+  within('空列占位顶部', placement.y, start.y - 1, start.y + 1);
+  assert.equal(await slot.evaluate(el => getComputedStyle(el).borderTopStyle), 'dashed');
+  within('占位高度', placement.height, start.height - 1, start.height + 1);
   await page.mouse.up();
   await cardWithTitle(lane(frame, 1), sample.title).waitFor();
+  await checkDragEnded();
+  assert.deepEqual(await sampleItem.boundingBox(), placement, '实际落点应与占位框一致');
+  assert.equal(method('storage.write').length, writesBeforeDrag + 1);
   assert.deepEqual(storage.boards[0].columns[1].cards, [sample]);
 
   // 以实际渲染像素核对 color-mix 和十六进制颜色，避免依赖 CSS 变量名。

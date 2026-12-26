@@ -2,7 +2,7 @@
   "id": "studio.project-board",
   "name": "项目看板",
   "description": "在左侧菜单管理项目看板。拖动卡片推进任务，设置优先级、截止日期和标签，搜索筛选卡片，关联并打开你选择的笔记。看板与笔记编号保存在当前账号的插件空间。",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "minSdkVersion": "1.0.0",
   "platforms": ["windows"],
   "permissions": [

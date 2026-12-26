@@ -195,16 +195,17 @@ function enableDrag(root, lanes, cards, drop) {
   let suppressClick = false;
   let source;
   let lane;
-  let marker;
+  let slot;
+  let hint;
   let frame;
   let ghost;
   let offsetX, offsetY;
   let x, y;
 
   function resetTarget() {
-    lane?.classList.remove('is-target', 'at-end');
-    marker?.classList.remove('insert-before');
-    lane = marker = null;
+    lane?.classList.remove('is-target');
+    slot?.remove();
+    lane = null;
     cancelAnimationFrame(frame);
   }
 
@@ -212,6 +213,7 @@ function enableDrag(root, lanes, cards, drop) {
     resetTarget();
     ghost?.remove();
     ghost = null;
+    slot = hint = null;
     root.classList.remove('dragging');
     source?.classList.remove('is-dragging');
     if (handle?.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
@@ -242,31 +244,51 @@ function enableDrag(root, lanes, cards, drop) {
     return lanes.has(target) ? target : null;
   }
 
-  function preview() {
-    ghost.style.transform = 'translate3d(' + (x - offsetX) + 'px,' + (y - offsetY) + 'px,0) rotate(1.5deg)';
-    const target = laneAt(x, y);
+  function originalPosition(target, before) {
+    return source.parentElement === target && source.nextElementSibling === before;
+  }
+
+  function showSlot(target) {
     if (target !== lane) {
       resetTarget();
       lane = target;
-      lane?.classList.add('is-target');
+      if (!lane) return;
+      lane.classList.add('is-target');
+      slot.replaceChildren();
+      if (!lane.querySelector('.board-item')) slot.append(hint);
     }
     if (!lane) return;
     const next = insertionPoint(lane, y);
-    if (next !== marker) {
-      marker?.classList.remove('insert-before');
-      marker = next;
-      marker?.classList.add('insert-before');
+    if (originalPosition(lane, next)) {
+      slot.remove();
+    } else if (!slot.parentElement || slot.nextElementSibling !== next) {
+      lane.insertBefore(slot, next);
     }
-    lane.classList.toggle('at-end', !marker);
+    // 浮卡经过空列提示时，保留虚线和底色，避免两层文字叠在一起。
+    if (hint.parentElement) {
+      const label = hint.getBoundingClientRect();
+      const card = ghost.getBoundingClientRect();
+      hint.classList.toggle('covered', card.left < label.right && card.right > label.left &&
+        card.top < label.bottom && card.bottom > label.top);
+    }
+  }
+
+  function preview() {
+    ghost.style.transform = 'translate3d(' + (x - offsetX) + 'px,' + (y - offsetY) + 'px,0)';
+    showSlot(laneAt(x, y));
+    // 横滚穿过列间空隙时继续滚动，空隙本身不接收卡片。
     const boardRect = root.getBoundingClientRect();
-    const laneRect = lane.getBoundingClientRect();
+    if (x < boardRect.left || x >= boardRect.right || y < boardRect.top || y >= boardRect.bottom) return;
     const dx = edgeSpeed(x, boardRect.left, boardRect.right);
-    const dy = edgeSpeed(y, laneRect.top, laneRect.bottom);
-    if (dx || dy) {
-      root.scrollLeft += dx;
-      lane.scrollTop += dy;
-      frame = requestAnimationFrame(preview);
-    }
+    const laneRect = lane?.getBoundingClientRect();
+    const dy = laneRect ? edgeSpeed(y, laneRect.top, laneRect.bottom) : 0;
+    if (!dx && !dy) return;
+    frame = requestAnimationFrame(() => {
+      const left = root.scrollLeft, top = lane?.scrollTop;
+      if (dx) root.scrollLeft += dx;
+      if (dy) lane.scrollTop += dy;
+      if (left !== root.scrollLeft || top !== lane?.scrollTop) preview();
+    });
   }
 
   // 触屏保留原生滚动，通过“移动卡片”按钮排序。
@@ -292,11 +314,17 @@ function enableDrag(root, lanes, cards, drop) {
       offsetX = x - rect.left;
       offsetY = y - rect.top;
       ghost = source.cloneNode(true);
+      ghost.querySelector('.board-move').remove();
       ghost.className = 'drag-preview';
       ghost.style.width = rect.width + 'px';
       ghost.inert = true;
       ghost.setAttribute('aria-hidden', 'true');
       document.body.append(ghost);
+      slot = node('div', 'drop-slot');
+      slot.style.height = rect.height + 'px';
+      slot.setAttribute('aria-hidden', 'true');
+      hint = node('span', '', tr('松开放置', 'Drop here'));
+      hint.prepend(icon('drop', 17));
       root.classList.add('dragging');
       source.classList.add('is-dragging');
       suppressClick = true;
@@ -322,7 +350,7 @@ function enableDrag(root, lanes, cards, drop) {
     const before = insertionPoint(target, event.clientY);
     const card = cards.get(source);
     const column = lanes.get(target);
-    const unchanged = source.parentElement === target && source.nextElementSibling === before;
+    const unchanged = originalPosition(target, before);
     finish();
     // 先清理拖动反馈，交给页面保存后重绘，失败时由页面展示草稿。
     if (!unchanged) Promise.resolve().then(() => drop(card, column, cards.get(before))).catch(report);
