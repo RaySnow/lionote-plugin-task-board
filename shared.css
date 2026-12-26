@@ -1,19 +1,25 @@
+/* 将客户端的字体别名映射到本机已安装的字体，缺失时沿用正文后备字体。 */
+@font-face { font-family: msyh; src: local("Microsoft YaHei"); }
+@font-face { font-family: simkai; src: local("KaiTi"); }
+@font-face { font-family: simfang; src: local("FangSong"); }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 html { font-size: var(--ln-size, 16px); }
 body {
   --paper: var(--ln-bg, Canvas);
   --ink: var(--ln-text, CanvasText);
-  --muted: color-mix(in srgb, var(--ink) 72%, var(--paper));
-  --quiet: color-mix(in srgb, var(--ink) 64%, var(--paper));
+  /* 同时覆盖列头叠加反色面板、标签底色和悬停状态。 */
+  --muted: color-mix(in srgb, var(--ink) 83%, var(--paper));
+  --quiet: color-mix(in srgb, var(--ink) 78%, var(--paper));
   --accent: var(--ln-accent, Highlight);
+  --link: color-mix(in srgb, var(--accent) 18%, var(--ink));
   --tint: color-mix(in srgb, var(--accent) 8%, var(--paper));
   --line: color-mix(in srgb, var(--ln-border, ButtonBorder) 95%, var(--paper));
   --field: color-mix(in srgb, var(--ink) 15%, var(--line));
   --soft: color-mix(in srgb, var(--ln-panel, var(--paper)) 10%, var(--paper));
   --column: color-mix(in srgb, var(--ink) 3%, var(--soft));
-  --red: #ae3831;
-  --orange: #8c5b16;
+  --red: #a6322c;
+  --orange: #845313;
   --shadow: 0 3px 14px color-mix(in srgb, var(--ink) 13%, transparent);
   --mask: color-mix(in srgb, var(--ink) 24%, transparent);
   --gutter: clamp(8px, 1.1vw, 16px);
@@ -45,6 +51,7 @@ html[style*="color-scheme: dark"] body {
 svg { flex: none; pointer-events: none; }
 ::selection { color: var(--on-accent, HighlightText); background: var(--accent); }
 input { accent-color: var(--accent); }
+::placeholder { color: var(--muted); opacity: 1; }
 button, input, select, textarea {
   min-width: 0;
   max-width: 100%;
@@ -64,7 +71,7 @@ button {
   font-weight: 500;
   cursor: pointer;
 }
-button:enabled:hover, select:hover { background-color: var(--soft); }
+button:enabled:where(:not(.primary)):hover, select:hover { background-color: var(--soft); }
 button:disabled { opacity: .55; cursor: default; }
 button.primary {
   background: var(--accent);
@@ -75,6 +82,14 @@ button.primary:enabled:hover { box-shadow: inset 0 0 0 1px currentColor; }
 button.danger, [role=alert] { color: var(--red); }
 button.danger:enabled:hover { background: color-mix(in srgb, var(--red) 8%, var(--paper)); }
 button.active, button.active:hover { color: var(--ink); border-color: var(--accent); background: var(--tint); }
+.filter-count {
+  min-width: 1.35em;
+  border-radius: 1em;
+  font-size: max(12px, .9em);
+  font-variant-numeric: tabular-nums;
+  background: var(--accent);
+  color: var(--on-accent, HighlightText);
+}
 button.icon-button {
   padding: 0;
   min-width: max(24px, 1.8em);
@@ -84,7 +99,7 @@ button.icon-button {
   background: transparent;
 }
 button.icon-button:enabled:hover { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: 1px; }
 h2 { font-size: 1.16em; margin: 0; }
 .toolbar {
   display: flex;
@@ -96,6 +111,7 @@ h2 { font-size: 1.16em; margin: 0; }
   overflow: auto;
   border-bottom: 1px solid var(--line);
 }
+.toolbar > h2 { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .board-picker, .toolbar-actions, .search-box, .note-actions {
   display: flex;
   align-items: center;
@@ -103,7 +119,7 @@ h2 { font-size: 1.16em; margin: 0; }
   gap: .38em;
 }
 .board-picker { max-width: 100%; margin-inline-end: auto; }
-.board-picker > svg:first-child, .empty-state > svg { color: var(--accent); }
+.board-picker > svg:first-child, .empty-state > svg { color: var(--focus, var(--accent)); }
 .board-picker select {
   cursor: pointer;
   font-weight: 650;
@@ -126,7 +142,7 @@ h2 { font-size: 1.16em; margin: 0; }
 }
 .search-box input { flex: 1; min-height: 1.9em; padding: 0; background: transparent; border: 0; color: var(--ink); }
 .search-box input:focus { outline: none; }
-.search-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--tint); }
+.search-box:focus-within { border-color: var(--focus, var(--accent)); box-shadow: 0 0 0 2px var(--tint); }
 .popover, dialog {
   background: var(--paper);
   color: var(--ink);
@@ -137,13 +153,14 @@ h2 { font-size: 1.16em; margin: 0; }
 }
 .popover {
   position: fixed;
+  width: max-content;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   z-index: 10;
   padding: .32em;
   max-width: calc(100vw - 16px);
   max-height: calc(100vh - 16px);
-  min-width: min(11em, 90vw);
+  min-width: min(11em, 100vw - 16px);
 }
 .popover button { border: none; justify-content: flex-start; text-align: start; gap: .65em; }
 .popover label { padding: .55em; }
@@ -153,6 +170,7 @@ h2 { font-size: 1.16em; margin: 0; }
   overflow: auto;
   background: color-mix(in srgb, var(--red) 8%, var(--paper));
 }
+#status[role=status]:not(:empty) { color: var(--ink); background: var(--soft); }
 #content { min-height: 0; flex: 1; overflow: auto; }
 .empty-state {
   display: grid;
@@ -228,7 +246,7 @@ textarea { min-height: 4.65em; resize: vertical; }
 }
 .board-header strong { font-size: 1em; -webkit-line-clamp: 2; }
 .list-state { color: var(--quiet); }
-.board-column[data-status=doing] .list-state { color: var(--accent); }
+.board-column[data-status=doing] .list-state { color: var(--link); }
 .board-column[data-status=done] .list-state { color: var(--muted); }
 .board-count {
   color: var(--muted);
@@ -237,7 +255,7 @@ textarea { min-height: 4.65em; resize: vertical; }
 }
 .board-actions { margin-inline-start: auto; }
 .board-actions button { color: var(--muted); }
-.board-actions button:first-child:hover { color: var(--accent); background: var(--paper); }
+.board-actions button:first-child:hover { color: var(--link); background: var(--paper); }
 .board-lane {
   min-height: 0;
   overflow-y: auto;
@@ -326,7 +344,7 @@ textarea { min-height: 4.65em; resize: vertical; }
 .priority[data-priority=medium] svg, .today { color: var(--orange); }
 .priority[data-priority=low] svg { color: var(--quiet); }
 .board-card-note {
-  color: color-mix(in srgb, var(--accent) 48%, var(--ink));
+  color: var(--link);
   justify-content: flex-start;
   border-top: 1px solid var(--line);
   border-radius: 0 0 5px 5px;
@@ -361,7 +379,7 @@ textarea { min-height: 4.65em; resize: vertical; }
 }
 .insert-before::before { top: calc(-.23rem - 2px); }
 .at-end .board-item:last-child::after { bottom: calc(-.23rem - 2px); }
-.board-lane.is-target:empty::before { color: var(--accent); border-color: currentColor; }
+.board-lane.is-target:empty::before { color: var(--link); border-color: currentColor; }
 
 @media (pointer: coarse) {
   button.icon-button { min-width: 2.6em; min-height: 2.6em; }

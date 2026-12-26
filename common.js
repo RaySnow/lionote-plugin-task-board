@@ -27,6 +27,7 @@ function action(parent, label, fn, symbol, style = '') {
 }
 
 function report(error) {
+  $('status').setAttribute('role', 'alert');
   $('status').textContent = error?.message || String(error);
 }
 
@@ -62,23 +63,44 @@ function popover(parent, label, symbol, populate, style = 'icon-button') {
     populate(panel, dismiss);
     document.body.append(panel);
     trigger.setAttribute('aria-expanded', 'true');
-    const rect = trigger.getBoundingClientRect();
-    const left = Math.min(rect.right - panel.offsetWidth, innerWidth - panel.offsetWidth - 8);
-    const top = Math.min(rect.bottom + 6, innerHeight - panel.offsetHeight - 8);
-    panel.style.left = Math.max(8, left) + 'px';
-    panel.style.top = Math.max(8, top) + 'px';
+    function position() {
+      const rect = trigger.getBoundingClientRect();
+      const {width, height} = panel.getBoundingClientRect();
+      const below = rect.bottom + 6;
+      const above = rect.top - height - 6;
+      const top = below + height > innerHeight - 8 && above >= 8 ? above : below;
+      panel.style.left = Math.max(8, Math.min(rect.right, innerWidth - 8) - width) + 'px';
+      panel.style.top = Math.max(8, Math.min(top, innerHeight - height - 8)) + 'px';
+      // 字号增大或可用高度缩小时，确保当前控件仍可见。
+      const focus = document.activeElement;
+      if (panel.contains(focus)) {
+        const item = focus.getBoundingClientRect();
+        const bounds = panel.getBoundingClientRect();
+        if (item.bottom > bounds.bottom) panel.scrollTop += item.bottom - bounds.bottom + 4;
+        else if (item.top < bounds.top) panel.scrollTop -= bounds.top - item.top + 4;
+      }
+    }
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(panel);
+    observer.observe(trigger);
+    listeners.signal.addEventListener('abort', () => observer.disconnect());
     const outside = event => {
       if (!panel.contains(event.target) && !trigger.contains(event.target)) dismiss();
     };
     document.addEventListener('pointerdown', outside, options);
     document.addEventListener('focusin', outside, options);
     document.addEventListener('keydown', event => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
         dismiss();
       }
     }, options);
-    window.addEventListener('resize', dismiss, options);
+    window.addEventListener('resize', position, options);
+    window.addEventListener('lionote-theme', position, options);
+    document.addEventListener('scroll', event => {
+      if (!panel.contains(event.target)) position();
+    }, {...options, capture: true});
     panel.querySelector('button, select')?.focus();
   }, symbol, style);
   trigger.setAttribute('aria-expanded', 'false');
@@ -86,7 +108,7 @@ function popover(parent, label, symbol, populate, style = 'icon-button') {
 }
 
 // 保持原对话框直到异步操作结束。返回 false 或出错时，输入、选择和焦点仍在原处。
-function form(title, fields, submit, {extra, remove, description, danger} = {}) {
+function form(title, fields, submit, {extra, remove, description, danger, closeOnly, confirmLabel} = {}) {
   return new Promise(resolve => {
     const modal = ctl('dialog');
     const body = ctl('form');
@@ -133,33 +155,44 @@ function form(title, fields, submit, {extra, remove, description, danger} = {}) 
       warning.textContent = text;
       warning.hidden = false;
     }
+    const pending = ctl('div', tr('处理中…', 'Working…'));
+    pending.hidden = true;
+    pending.setAttribute('role', 'status');
     async function run(operation) {
       if (body.inert) return;
       warning.hidden = true;
       const focus = document.activeElement;
       body.inert = true;
+      const timer = setTimeout(() => { pending.hidden = false; }, 400);
+      let nextFocus;
       try {
-        await operation();
+        nextFocus = await operation();
       } catch (error) {
         warn(error?.message || String(error));
       } finally {
+        clearTimeout(timer);
+        pending.hidden = true;
         body.inert = false;
         if (modal.open) {
-          if (body.contains(focus)) focus.focus();
-          else body.querySelector('input, button')?.focus();
+          if (nextFocus instanceof HTMLElement && body.contains(nextFocus)) nextFocus.focus();
+          else if (body.contains(focus)) focus.focus();
+          else body.querySelector('input, textarea, select, button')?.focus();
         }
       }
     }
 
     extra?.(body, run);
+    // 操作期间表单 inert，进度提示留在表单之外供读屏软件播报。
+    modal.prepend(pending);
     body.append(warning, footer);
     if (remove) {
       action(footer, tr('删除卡片', 'Delete card'), () => run(async () => {
         if (await remove()) modal.close();
       }), 'trash', 'danger');
     }
-    action(footer, tr('取消', 'Cancel'), () => modal.close());
-    const ok = action(footer, tr('确定', 'OK'), () => {
+    const cancel = action(footer, closeOnly ? tr('关闭', 'Close') : tr('取消', 'Cancel'), () => modal.close());
+    const label = confirmLabel ?? (danger ? tr('删除', 'Delete') : tr('确定', 'OK'));
+    const ok = closeOnly ? null : action(footer, label, () => {
       for (const input of Object.values(inputs)) {
         if (input.required && !input.value.trim()) {
           warn(tr('请填写内容，不能只输入空格。', 'Enter a value other than spaces.'));
@@ -182,8 +215,20 @@ function form(title, fields, submit, {extra, remove, description, danger} = {}) 
     // 宿主只允许脚本，显式处理确认键，避免触发表单提交。
     body.onsubmit = event => event.preventDefault();
     body.onkeydown = event => {
-      if (event.isComposing || event.key !== 'Enter') return;
-      if (event.target.type === 'text' || event.ctrlKey || event.metaKey) {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      const modified = event.ctrlKey || event.metaKey || event.altKey || event.shiftKey;
+      // 输入法选词交给浏览器。按钮只接受明确激活，避免组合键或长按穿透到删除确认。
+      if (event.isComposing || event.keyCode === 229 || event.repeat) {
+        if (event.target.type === 'button') event.preventDefault();
+        return;
+      }
+      if (event.target.type === 'button') {
+        if (modified) event.preventDefault();
+        return;
+      }
+      if (danger || !ok || event.key !== 'Enter' || event.altKey || event.shiftKey) return;
+      if (event.target.type === 'text' ||
+          (event.target.type === 'textarea' && (event.ctrlKey || event.metaKey))) {
         event.preventDefault();
         ok.click();
       }
@@ -194,6 +239,7 @@ function form(title, fields, submit, {extra, remove, description, danger} = {}) 
     };
     document.body.append(modal);
     modal.showModal();
+    if (danger) cancel.focus({preventScroll: true});
     const first = Object.values(inputs)[0];
     if (first?.type === 'text') first.select();
   });

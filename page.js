@@ -78,15 +78,20 @@ async function refreshNoteTitles() {
   }
 }
 
-async function runBusy(operation) {
+async function runBusy(operation, progress = tr('正在加载…', 'Loading…')) {
   if (busy) return;
   busy = true;
   $('toolbar').inert = true;
   $('content').inert = true;
-  $('status').textContent = '';
+  const status = $('status');
+  status.setAttribute('role', 'status');
+  status.textContent = '';
+  const timer = setTimeout(() => { status.textContent = progress; }, 400);
   try {
     await operation();
   } finally {
+    clearTimeout(timer);
+    if (status.textContent === progress) status.textContent = '';
     busy = false;
     $('toolbar').inert = false;
     render();
@@ -102,6 +107,7 @@ async function load() {
     }
     try {
       state = await readState();
+      activeId = state.activeBoardId;
       clearFilters();
       pendingSave = null;
     } catch (error) {
@@ -112,19 +118,48 @@ async function load() {
       return;
     }
     await refreshNoteTitles();
-  });
+  }, tr('正在读取看板…', 'Loading boards…'));
 }
 
-async function save(update, nextId = activeId) {
+function fits(data) {
+  return new TextEncoder().encode(JSON.stringify(data)).byteLength <= maxBytes;
+}
+
+// 沿用宿主上次成功读取或写入的版本，切换失败仍可浏览当前窗口的看板。
+async function switchBoard(id) {
+  if (busy || pendingSave || id === activeId) return;
+  activeId = id;
+  clearFilters();
+  await runBusy(async () => {
+    const draft = {...state, activeBoardId: id};
+    try {
+      if (!fits(draft)) throw Error(tr('看板数据超过 4 MiB。', 'Board data exceeds 4 MiB.'));
+      await lionote.call('storage.write', draft);
+      state = draft;
+    } catch (error) {
+      report(tr('未能记住上次选择的看板。', 'Could not remember the selected board.') + ' ' + message(error));
+    }
+  }, tr('正在保存…', 'Saving…'));
+  $('toolbar').querySelector('select')?.focus();
+}
+
+async function save(update, {nextId = activeId, summary} = {}) {
   if (busy || pendingSave) return;
   const draft = structuredClone(state);
   update(draft.boards, draft.boards.find(board => board.id === activeId));
   // 按整份 JSON 的 UTF-8 字节数检查。超限时留在表单中，可直接缩减内容。
-  if (new TextEncoder().encode(JSON.stringify(draft)).byteLength > maxBytes) {
-    throw Error(tr('看板数据超过 4 MiB，请减少内容后再保存。', 'Board data exceeds 4 MiB. Reduce the content and save again.'));
+  if (!draft.boards.some(board => board.id === nextId)) nextId = draft.boards[0]?.id;
+  if (nextId) draft.activeBoardId = nextId;
+  else delete draft.activeBoardId;
+  // 旧看板可能已占满空间，优先保留内容。
+  if (!fits(draft)) {
+    delete draft.activeBoardId;
+    if (!fits(draft)) {
+      throw Error(tr('看板数据超过 4 MiB，请减少内容后再保存。', 'Board data exceeds 4 MiB. Reduce the content and save again.'));
+    }
   }
   if (nextId !== activeId) clearFilters();
-  pendingSave = { draft, nextId, reloadRequired: false };
+  pendingSave = { draft, nextId, summary, reloadRequired: false };
   await saveDraft();
 }
 
@@ -146,7 +181,7 @@ async function saveDraft() {
     activeId = pendingSave.nextId;
     pendingSave = null;
     await refreshNoteTitles();
-  });
+  }, tr('正在保存…', 'Saving…'));
 }
 
 async function openNote(id) {
@@ -183,7 +218,7 @@ function editBoard(board) {
         const columns = listStatuses().map(([status, title]) => ({id: uid(), title, status, cards: []}));
         boards.push({id, title: name.trim(), columns});
       }
-    }, id);
+    }, {nextId: id, summary: name});
   });
 }
 
@@ -202,7 +237,7 @@ function editColumn(column) {
     const firstDone = board.columns.findIndex(item => columnStatus(item) === 'done');
     const index = status === 'done' || firstDone < 0 ? board.columns.length : firstDone;
     board.columns.splice(index, 0, {id: uid(), title, status, cards: []});
-  }));
+  }, {summary: [name, listStatuses().find(([id]) => id === status)[1]].join('\n')}));
 }
 
 async function move(card, destination, before) {
@@ -213,7 +248,7 @@ async function move(card, destination, before) {
     const target = board.columns.find(column => column.id === destination.id).cards;
     const index = before ? target.findIndex(candidate => candidate.id === before.id) : -1;
     target.splice(index < 0 ? target.length : index, 0, item);
-  });
+  }, {summary: cardSummary(card, destination)});
 }
 
 function priorities() {
@@ -222,6 +257,52 @@ function priorities() {
 
 function confirmDelete(title, description) {
   return form(title, [], null, {description, danger: true});
+}
+
+function cardSummary(card, column) {
+  const priority = priorities().find(([id]) => id === card.priority)?.[1];
+  const tags = Array.isArray(card.tags) ? card.tags.join(', ') : card.tags;
+  return [
+    tr('看板', 'Board') + ': ' + current().title,
+    tr('所在列', 'List') + ': ' + column.title,
+    tr('标题', 'Title') + ': ' + card.title,
+    tr('优先级', 'Priority') + ': ' + (priority || tr('无', 'None')),
+    tr('截止日期', 'Due date') + ': ' + (card.due || ''),
+    tr('标签', 'Tags') + ': ' + (tags || ''),
+    tr('关联笔记编号', 'Linked note ID') + ': ' + (card.noteId || ''),
+    tr('说明', 'Details') + ':',
+    card.details ?? '',
+  ].join('\n');
+}
+
+function viewDraft() {
+  // 沙箱不需要剪贴板授权。只展示本次变动，不把整份数据或缓存的笔记标题带出去。
+  function extra(parent) {
+    const label = ctl('label', tr('草稿内容', 'Draft contents'));
+    const text = ctl('textarea');
+    text.readOnly = true;
+    text.rows = 10;
+    text.value = pendingSave.summary;
+    label.append(text);
+    parent.append(label);
+    action(parent, tr('全选草稿', 'Select entire draft'), () => {
+      text.focus();
+      text.select();
+    });
+  }
+  return form(tr('查看草稿', 'View draft'), [], null, {
+    extra, closeOnly: true,
+    description: tr('请在放弃草稿前选中所需内容，按 Ctrl+C 复制。', 'Select what you need and press Ctrl+C to copy before discarding.'),
+  });
+}
+
+async function discardDraft() {
+  const confirmed = await form(tr('放弃草稿？', 'Discard draft?'), [], null, {
+    description: tr('读取成功后将丢失当前未保存的修改。请先复制需要的草稿内容。',
+      'Loading the latest data will discard your unsaved changes. Copy what you need first.'),
+    danger: true, confirmLabel: tr('放弃草稿', 'Discard draft'),
+  });
+  if (confirmed) await load();
 }
 
 function editCard(column, card) {
@@ -236,13 +317,12 @@ function editCard(column, card) {
       if (noteId) {
         const title = noteTitle?.trim() || tr('已关联笔记', 'Linked note');
         row.append(icon('note'), ctl('span', title));
-        action(row, tr('取消关联', 'Unlink'), () => {
+        return action(row, tr('取消关联', 'Unlink'), () => {
           noteId = null;
-          update();
+          update().focus();
         }, 'close');
-        return;
       }
-      action(row, tr('关联笔记', 'Link note'), () => run(async () => {
+      return action(row, tr('关联笔记', 'Link note'), () => run(async () => {
         const picked = await lionote.call('notes.pick');
         if (picked === null) return;
         if (!hasText(picked)) throw Error(tr('无法识别所选笔记。', 'Invalid note selection.'));
@@ -251,7 +331,7 @@ function editCard(column, card) {
         noteTitle = response && Object.hasOwn(response, picked) && typeof response[picked] === 'string'
           ? response[picked] : '';
         noteId = picked;
-        update();
+        return update();
       }), 'note');
     }
     update();
@@ -262,7 +342,7 @@ function editCard(column, card) {
     await save((_, board) => {
       const source = board.columns.find(item => item.id === column.id);
       source.cards.splice(source.cards.findIndex(item => item.id === card.id), 1);
-    });
+    }, {summary: cardSummary(card, column)});
     return true;
   }
 
@@ -278,7 +358,11 @@ function editCard(column, card) {
       placeholder: tr('多个标签用逗号分隔', 'Separate tags with commas')},
   ], values => {
     const {title, details, priority, due} = values;
-    const tags = [...new Set(values.tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean))];
+    const tags = card?.tags && values.tags === card.tags.join(', ')
+      ? card.tags
+      : [...new Set(values.tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean))];
+    const destination = current().columns.find(item => item.id === values.column);
+    const summary = cardSummary({...values, noteId}, destination);
     return save((_, board) => {
       const source = board.columns.find(item => item.id === column.id);
       const index = source.cards.findIndex(item => item.id === card?.id);
@@ -288,7 +372,7 @@ function editCard(column, card) {
       target.cards.splice(position, 0, {
         ...card, id: card?.id ?? uid(), title: title.trim(), details, noteId, priority, due, tags,
       });
-    });
+    }, {summary});
   }, {extra: noteField, remove: card && remove});
 }
 
@@ -305,7 +389,7 @@ function columnHeader(element, column) {
       return save((_, board) => {
         const [item] = board.columns.splice(index, 1);
         board.columns.splice(index + offset, 0, item);
-      });
+      }, {summary: column.title + ' → ' + (index + offset + 1)});
     }
     if (index > 0) action(panel, tr('向左移动', 'Move left'), () => moveColumn(-1), 'left');
     if (index < current().columns.length - 1) {
@@ -315,7 +399,8 @@ function columnHeader(element, column) {
       action(panel, tr('删除空列', 'Delete empty list'), async () => {
         close();
         if (await confirmDelete(tr('删除这个空列？', 'Delete empty list?'), column.title)) {
-          await save((_, board) => board.columns.splice(board.columns.findIndex(item => item.id === column.id), 1));
+          await save((_, board) => board.columns.splice(board.columns.findIndex(item => item.id === column.id), 1),
+            {summary: tr('删除空列', 'Delete empty list') + ': ' + column.title});
         }
       }, 'trash', 'danger');
     }
@@ -336,7 +421,8 @@ function boardMenu(panel, close, board) {
   action(panel, tr('删除看板', 'Delete board'), async () => {
     close();
     if (await confirmDelete(tr('删除这个看板及其中的卡片？', 'Delete this board and all its cards?'), board.title)) {
-      await save(items => items.splice(items.findIndex(item => item.id === board.id), 1));
+      await save(items => items.splice(items.findIndex(item => item.id === board.id), 1),
+        {summary: tr('删除看板', 'Delete board') + ': ' + board.title});
     }
   }, 'trash', 'danger');
 }
@@ -361,12 +447,7 @@ function toolbar(bar, boards, board) {
   const picker = ctl('div');
   picker.className = 'board-picker';
   picker.append(icon('board', 20));
-  select(picker, tr('选择看板', 'Select board'), boards.map(item => [item.id, item.title]), board.id, id => {
-    activeId = id;
-    clearFilters();
-    render();
-    $('toolbar').querySelector('select')?.focus();
-  });
+  select(picker, tr('选择看板', 'Select board'), boards.map(item => [item.id, item.title]), board.id, switchBoard);
   action(picker, tr('新建看板', 'New board'), () => editBoard(null), 'plus', 'icon-button');
 
   const actions = ctl('div');
@@ -404,6 +485,10 @@ function toolbar(bar, boards, board) {
       tagFilter, value => { tagFilter = value; });
     action(panel, tr('完成', 'Done'), close, 'check', 'primary');
   }, '');
+  const count = ctl('span');
+  count.className = 'filter-count';
+  count.setAttribute('aria-hidden', 'true');
+  filter.append(count);
   const reset = action(actions, tr('清空筛选', 'Clear filters'), () => {
     clearFilters();
     search.value = '';
@@ -414,7 +499,11 @@ function toolbar(bar, boards, board) {
   popover(actions, tr('更多操作', 'More actions'), 'more', (panel, close) => boardMenu(panel, close, board));
 
   function updateControls() {
-    filter.classList.toggle('active', !!(priorityFilter || tagFilter));
+    const total = Number(!!priorityFilter) + Number(!!tagFilter);
+    count.hidden = !total;
+    count.textContent = String(total);
+    filter.classList.toggle('active', total > 0);
+    filter.setAttribute('aria-pressed', String(total > 0));
     reset.hidden = !(query || priorityFilter || tagFilter);
   }
   function update() {
@@ -459,13 +548,14 @@ function render() {
   const boards = pendingSave?.draft.boards ?? state.boards;
   const board = boards.find(item => item.id === (pendingSave ? pendingSave.nextId : activeId)) ?? boards[0];
   if (pendingSave) {
+    action(bar, tr('查看草稿', 'View draft'), viewDraft);
+    if (!pendingSave.reloadRequired) action(bar, tr('重试保存', 'Retry save'), saveDraft);
+    action(bar, tr('放弃草稿并读取最新版', 'Discard draft and load latest'), discardDraft);
     if (board) {
       const heading = document.createElement('h2');
       heading.textContent = board.title;
       bar.append(heading);
     }
-    if (!pendingSave.reloadRequired) action(bar, tr('重试保存', 'Retry save'), saveDraft);
-    action(bar, tr('放弃草稿并读取最新版', 'Discard draft and load latest'), load);
   } else if (board) {
     toolbar(bar, boards, board);
   } else {

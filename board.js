@@ -1,17 +1,24 @@
 import { icon } from './icons.js';
 import { columnStatus, report, tr } from './common.js';
 
-// 宿主以 #RRGGBB 下发主色。按相对亮度选取对比度较高的按钮文字。
-function applyAccentContrast() {
-  const root = document.documentElement;
-  const accent = getComputedStyle(root).getPropertyValue('--ln-accent').trim();
-  if (!/^#[0-9a-f]{6}$/i.test(accent)) return;
-  const channels = accent.slice(1).match(/../g).map(pair => {
+// 宿主以 #RRGGBB 下发颜色。实心按钮和内容区焦点分别按各自底色计算。
+function luminance(color) {
+  const channels = color.slice(1).match(/../g).map(pair => {
     const channel = parseInt(pair, 16) / 255;
     return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
   });
-  const luminance = channels[0] * .2126 + channels[1] * .7152 + channels[2] * .0722;
-  root.style.setProperty('--on-accent', luminance > .179 ? '#000' : '#fff');
+  return channels[0] * .2126 + channels[1] * .7152 + channels[2] * .0722;
+}
+function applyAccentContrast() {
+  const root = document.documentElement;
+  const style = getComputedStyle(root);
+  const accent = style.getPropertyValue('--ln-accent').trim();
+  const paper = style.getPropertyValue('--ln-bg').trim();
+  if (!/^#[0-9a-f]{6}$/i.test(accent) || !/^#[0-9a-f]{6}$/i.test(paper)) return;
+  const a = luminance(accent), b = luminance(paper);
+  const contrast = (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+  root.style.setProperty('--on-accent', a > .179 ? '#000' : '#fff');
+  root.style.setProperty('--focus', contrast >= 3 ? 'var(--ln-accent)' : 'var(--ln-text)');
 }
 window.addEventListener('lionote-theme', applyAccentContrast);
 applyAccentContrast();
