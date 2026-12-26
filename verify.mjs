@@ -62,7 +62,8 @@ function testHost() {
 const hostDirectory = process.argv[2] && resolve(process.argv[2]);
 const host = hostDirectory
   ? readFileSync(join(hostDirectory, 'host.html'), 'utf8')
-  : `<!doctype html><iframe sandbox="allow-scripts" style="border:0;width:100%;height:95vh"></iframe><script>(${testHost})();</script>`;
+  : `<!doctype html><style>html,body,iframe{margin:0;border:0;width:100%;height:100%;display:block}</style>
+    <iframe sandbox="allow-scripts"></iframe><script>(${testHost})();</script>`;
 const sdk = hostDirectory ? readFileSync(join(hostDirectory, 'sdk.js'), 'utf8') : `(${testSdk})();`;
 const zipManifest = JSON.parse(readFileSync(join(project, 'manifest.json'), 'utf8'));
 const archive = unzipSync(readFileSync(join(project, `${zipManifest.id}-${zipManifest.version}.zip`)));
@@ -668,6 +669,188 @@ try {
     return rect.left >= 0 && rect.right <= innerWidth && el.scrollWidth <= el.clientWidth;
   }));
   await button(frame, 'Cancel').click();
+
+  // 用真实宿主的配色和字号检查默认桌面密度。大字模式独立检查缩放和滚动。
+  const light = { ...theme, css: {
+    bg: '#ffffff', panel: '#fafafa', text: '#000000', accent: '#000000', border: '#f5f4f1', size: '16px', font: 'system-ui',
+  } };
+  const dark = { ...theme, mode: 'dark', css: {
+    ...light.css, bg: '#202020', panel: '#212121', text: '#d1d1d1', accent: '#448aff', border: '#343434',
+  } };
+  await page.setViewportSize({ width: 950, height: 634 });
+  const sample = {
+    id: 'sample', title: '核对发布说明', details: '补充两张截图', noteId: null,
+    priority: 'high', due: '2024-02-29', tags: ['设计', '测试'],
+  };
+  storage = { version: 1, boards: [{
+    id: 'layout', title: '发布计划', columns: [
+      { id: 'todo', title: '待做', cards: [sample, { id: 'next-card', title: '提交审核' }] },
+      { id: 'doing', title: '进行中', cards: [] },
+      { id: 'done', title: '完成', cards: [] },
+    ],
+  }] };
+  storageRevision++;
+  frame = await open(page, '新建看板', light);
+  const sampleCard = cardWithTitle(frame, sample.title);
+  await sampleCard.waitFor();
+  const layout = await frame.locator('body').evaluate(body => {
+    const first = selector => body.querySelector(selector);
+    const rect = selector => first(selector).getBoundingClientRect();
+    const font = selector => parseFloat(getComputedStyle(first(selector)).fontSize);
+    const cards = body.querySelectorAll('.board-item');
+    return {
+      viewport: [innerWidth, innerHeight],
+      toolbar: rect('#toolbar').height,
+      header: rect('.board-header').height,
+      card: rect('.board-item').height,
+      gap: cards[1].getBoundingClientRect().top - cards[0].getBoundingClientRect().bottom,
+      radius: parseFloat(getComputedStyle(cards[0]).borderTopLeftRadius),
+      title: font('.board-card strong'),
+      details: font('.board-card small'),
+      tags: font('.card-tag'),
+      due: font('.due'),
+      priority: font('.priority'),
+    };
+  });
+  await sampleCard.click();
+  const editor = frame.getByRole('dialog');
+  const dialogSize = await editor.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return { width: rect.width, height: rect.height };
+  });
+  console.log('桌面实测（CSS px）', layout, dialogSize);
+  const within = (name, value, min, max) => assert.ok(value >= min && value <= max,
+    `${name} 实测 ${value}px，预期 ${min}～${max}px`);
+  assert.deepEqual(layout.viewport, [950, 634]);
+  within('工具栏', layout.toolbar, 39, 45);
+  within('列头', layout.header, 29, 35);
+  within('卡片', layout.card, 55, 100);
+  within('卡片间距', layout.gap, 5.9, 8.1);
+  within('卡片圆角', layout.radius, 1, 8);
+  within('卡片标题', layout.title, 13, 14.1);
+  for (const name of ['details', 'tags', 'due', 'priority']) within(name, layout[name], 11, 13);
+  within('编辑框宽度', dialogSize.width, 459, 501);
+  within('编辑框高度', dialogSize.height, 399, 461);
+  await button(frame, '取消').click();
+
+  // 列底留白与页面同色，并且可直接接收拖放。取样点远离列头、按钮和滚动边界。
+  const dropPoint = await column(frame, 1).evaluate(el => {
+    const bounds = el.getBoundingClientRect();
+    const point = { x: bounds.left + bounds.width / 2, y: innerHeight - 96 };
+    let hit = document.elementFromPoint(point.x, point.y);
+    while (hit && hit !== document.body) {
+      const css = getComputedStyle(hit);
+      if (css.backgroundColor !== 'rgba(0, 0, 0, 0)') {
+        if (css.backgroundColor !== getComputedStyle(document.body).backgroundColor) {
+          throw Error('空列底部存在整高色块：' + css.backgroundColor);
+        }
+        break;
+      }
+      hit = hit.parentElement;
+    }
+    return point;
+  });
+  const start = await sampleCard.boundingBox();
+  await page.mouse.move(start.x + 20, start.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(dropPoint.x, dropPoint.y, { steps: 10 });
+  await page.mouse.up();
+  await cardWithTitle(lane(frame, 1), sample.title).waitFor();
+  assert.deepEqual(storage.boards[0].columns[1].cards, [sample]);
+
+  // 以实际渲染像素核对 color-mix 和十六进制颜色，避免依赖 CSS 变量名。
+  async function inspectTheme(nextTheme, editing = false) {
+    await page.evaluate(data => window.applyPluginTheme(data), nextTheme);
+    if (editing) await field(frame, '标题').press('Tab');
+    else await frame.getByRole('searchbox').press('Tab');
+    const result = await frame.locator('body').evaluate(async (body, { theme, editing }) => {
+      const root = document.documentElement;
+      if (Object.entries(theme.css).some(([key, value]) => root.style.getPropertyValue('--ln-' + key) !== value)) {
+        await new Promise((resolve, reject) => {
+          setTimeout(() => reject(Error('等待宿主主题超时')), 4000);
+          window.addEventListener('lionote-theme', resolve, { once: true });
+        });
+      }
+      const canvas = document.createElement('canvas').getContext('2d');
+      function rgb(value) {
+        canvas.fillStyle = value;
+        canvas.fillRect(0, 0, 1, 1);
+        return [...canvas.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+      }
+      function luminance(value) {
+        const [r, g, b] = rgb(value).map(channel => {
+          const v = channel / 255;
+          return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4;
+        });
+        return .2126 * r + .7152 * g + .0722 * b;
+      }
+      function contrast(a, b) {
+        const x = luminance(a), y = luminance(b);
+        return (Math.max(x, y) + .05) / (Math.min(x, y) + .05);
+      }
+      const css = selector => getComputedStyle(body.querySelector(selector));
+      const button = css(editing ? 'dialog button[aria-label="确定"]' : '#toolbar button[aria-label="添加列"]');
+      const paper = (editing ? css('dialog') : getComputedStyle(body)).backgroundColor;
+      const card = css('.board-item').backgroundColor;
+      const title = css('.board-card strong');
+      const details = css('.board-card small');
+      const keyboard = getComputedStyle(document.activeElement);
+      return {
+        primary: rgb(button.backgroundColor),
+        expected: rgb(theme.css.accent),
+        background: rgb(paper),
+        expectedBackground: rgb(theme.css.bg),
+        column: rgb(css('.board-header').backgroundColor),
+        ink: rgb(title.color),
+        expectedInk: rgb(theme.css.text),
+        focus: rgb(keyboard.outlineColor),
+        outline: parseFloat(keyboard.outlineWidth),
+        size: parseFloat(title.fontSize),
+        contrast: [
+          contrast(button.backgroundColor, button.color),
+          contrast(title.color, card),
+          contrast(details.color, card),
+        ],
+        gradient: [...body.querySelectorAll('button, svg, header, .board-item')]
+          .some(el => getComputedStyle(el).backgroundImage.includes('gradient(')),
+      };
+    }, { theme: nextTheme, editing });
+    console.log('主题实测', nextTheme.mode, nextTheme.css.accent, '焦点', result.focus,
+      '标题字号', result.size, '最低对比度', Math.min(...result.contrast).toFixed(2));
+    assert.equal(result.gradient, false);
+    assert.deepEqual(result.background, result.expectedBackground);
+    assert.ok(result.column.every((channel, index) => Math.abs(channel - result.background[index]) < 40),
+      '列头背景应跟随宿主底色，护眼模式下避免深色面板占据整列');
+    assert.deepEqual(result.ink, result.expectedInk);
+    assert.deepEqual(result.primary, result.expected);
+    assert.deepEqual(result.focus, result.expected);
+    assert.ok(result.outline > 0, '键盘焦点必须可见');
+    assert.ok(result.contrast.every(value => value >= 4.5), '检查主按钮、标题和说明的文字对比度');
+    return result;
+  }
+  await inspectTheme(light);
+  await inspectTheme({ ...light, css: { ...light.css, accent: '#00705b' } });
+  const defaultDark = await inspectTheme(dark);
+  const enlarged = await inspectTheme({ ...dark, css: { ...dark.css, size: '20px' } });
+  assert.ok(enlarged.size > defaultDark.size);
+
+  // 编辑途中切换护眼与自定义深色，输入、焦点和撤销行为仍有效。
+  const writesBeforeTheme = method('storage.write').length;
+  await sampleCard.click();
+  const draft = '保留输入，继续核对';
+  await field(frame, '说明').fill(draft);
+  await inspectTheme({ ...light, css: {
+    ...light.css, bg: '#faf3e2', panel: '#212121', border: '#eae3cf',
+  } }, true);
+  assert.equal(await field(frame, '说明').inputValue(), draft);
+  await inspectTheme({ ...dark, css: {
+    ...dark.css, bg: '#102d31', panel: '#18373b', border: '#456163', text: '#e2f1ef', accent: '#9cdbca',
+  } }, true);
+  assert.equal(await field(frame, '说明').inputValue(), draft);
+  await page.keyboard.press('Escape');
+  await editor.waitFor({ state: 'hidden' });
+  assert.equal(method('storage.write').length, writesBeforeTheme);
+  assert.equal(storage.boards[0].columns[1].cards[0].details, sample.details);
 
   assert.deepEqual([...new Set(calls.map(call => call.method))].sort(), [...manifest.permissions].sort());
   assert.deepEqual(browserErrors, []);

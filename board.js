@@ -1,6 +1,21 @@
 import { icon } from './icons.js';
 import { columnStatus, report, tr } from './common.js';
 
+// 宿主以 #RRGGBB 下发主色。按相对亮度选取对比度较高的按钮文字。
+function applyAccentContrast() {
+  const root = document.documentElement;
+  const accent = getComputedStyle(root).getPropertyValue('--ln-accent').trim();
+  if (!/^#[0-9a-f]{6}$/i.test(accent)) return;
+  const channels = accent.slice(1).match(/../g).map(pair => {
+    const channel = parseInt(pair, 16) / 255;
+    return channel <= .04045 ? channel / 12.92 : ((channel + .055) / 1.055) ** 2.4;
+  });
+  const luminance = channels[0] * .2126 + channels[1] * .7152 + channels[2] * .0722;
+  root.style.setProperty('--on-accent', luminance > .179 ? '#000' : '#fff');
+}
+window.addEventListener('lionote-theme', applyAccentContrast);
+applyAccentContrast();
+
 let boardRoot;
 let disposeDrag;
 let scrollState;
@@ -81,11 +96,7 @@ function moveDialog(columns, source, card, drop) {
 function renderTags(tags) {
   const group = node('span', 'card-tags');
   for (const tag of tags.slice(0, 3)) {
-    // 以内容分色，跨列或刷新后同一标签保持同色。
-    let hash = 0;
-    for (const ch of tag) hash = (hash * 31 + ch.codePointAt(0)) & 0xffff;
     const badge = node('span', 'card-tag', tag);
-    badge.dataset.tone = hash % 5;
     badge.title = tag;
     group.append(badge);
   }
@@ -123,17 +134,21 @@ function cardView(card, column, columns, {click, drop, noteLink}) {
   const item = node('div', 'board-item');
   item.dataset.id = card.id;
   const edit = button('board-card', '', () => click(card, column));
-  if (Array.isArray(card.tags) && card.tags.length) edit.append(renderTags(card.tags));
   const heading = node('strong', '', card.title);
   heading.title = card.title;
   edit.append(heading);
-  if (card.details) edit.append(node('small', '', card.details));
+  if (card.details) {
+    const detail = node('small', '', card.details);
+    detail.title = card.details;
+    edit.append(detail);
+  }
   const priority = new Map([
     ['high', tr('高优先级', 'High')],
     ['medium', tr('中优先级', 'Medium')],
     ['low', tr('低优先级', 'Low')],
   ]);
   const meta = node('span', 'card-meta');
+  if (Array.isArray(card.tags) && card.tags.length) meta.append(renderTags(card.tags));
   if (priority.has(card.priority)) {
     const level = node('span', 'priority', priority.get(card.priority));
     level.dataset.priority = card.priority;
@@ -324,7 +339,7 @@ export function renderBoard(columns, callbacks) {
     const title = node('strong', '', column.title);
     title.title = column.title;
     section.dataset.status = columnStatus(column);
-    const status = icon({todo: 'circle', doing: 'progress', done: 'done'}[section.dataset.status], 18);
+    const status = icon({todo: 'circle', doing: 'progress', done: 'done'}[section.dataset.status], 15);
     status.classList.add('list-state');
     const visible = callbacks.matches ? column.cards.filter(callbacks.matches) : column.cards;
     const count = node('span', 'board-count', callbacks.matches
@@ -346,7 +361,8 @@ export function renderBoard(columns, callbacks) {
     if (callbacks.add) {
       const add = button('quick-add', tr('添加卡片', 'Add card'), () => callbacks.add(column));
       add.prepend(icon('plus'));
-      add.setAttribute('aria-label', tr('添加卡片到 ', 'Add card to ') + column.title);
+      add.title = tr('添加卡片到 ', 'Add card to ') + column.title;
+      add.setAttribute('aria-label', add.title);
       section.append(add);
     }
     boardRoot.append(section);

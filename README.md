@@ -1,6 +1,6 @@
 # 项目看板 · Project Board
 
-Lionote Windows 左侧菜单插件，版本 1.1.0。打开「项目看板」可以安排任务、拖动卡片、查找临近截止日期的工作，并跳转到自己选中的笔记。页面跟随宿主的简体中文或英文界面、主题和字号。
+Lionote Windows 左侧菜单插件，版本 1.1.1。打开「项目看板」可以安排任务、拖动卡片、查找临近截止日期的工作，并跳转到自己选中的笔记。页面跟随宿主的简体中文或英文界面、主题和字号。
 
 ## 从一个看板开始
 
@@ -10,6 +10,10 @@ Lionote Windows 左侧菜单插件，版本 1.1.0。打开「项目看板」可�
 4. 用鼠标拖动卡片调整顺序或跨列移动，拖动中按 Esc 可取消。键盘和触屏用户可以点卡片的「移动卡片」，选择目标列和插入位置。编辑卡片切换「所在列」会把它放在目标列末尾。
 
 在「搜索卡片」中输入标题、说明、标签或可访问的关联笔记标题片段，英文忽略大小写。点「筛选」可同时指定优先级和一个标签，再点「完成」。所有条件需同时满足。筛选后仍能拖动卡片，拖到列末时会排在整列末尾。点「清空筛选」恢复全部卡片。切换看板或重开页面也会清空条件。
+
+## 窗口和主题
+
+卡片较少时，列底会留出空白。把卡片拖到目标列下方的空白处松开，即可追加到该列末尾。窄窗口可在列区横向滚动。切换 Lionote 的浅色、深色、护眼模式、主色或字号后，按钮、键盘焦点和卡片文字随之更新。编辑中的输入会留在对话框内，点「确定」保存，按 Esc 取消。
 
 ## 调整流程
 
@@ -50,12 +54,16 @@ Lionote Windows 左侧菜单插件，版本 1.1.0。打开「项目看板」可�
 npm ci
 npm run build
 npm test
-Get-FileHash .\studio.project-board-1.1.0.zip -Algorithm SHA256
+Get-FileHash .\studio.project-board-1.1.1.zip -Algorithm SHA256
 ```
 
-构建生成 `index.html` 和 `studio.project-board-1.1.0.zip`，终端会显示字节数和 SHA-256。ZIP 根目录只含 `manifest.json` 与 `index.html`。源码变动后重新构建，再测试生成的包。复核发布包时，从同一提交的干净目录按锁文件安装依赖、重复构建并对照摘要。
+构建生成 `index.html` 和 `studio.project-board-1.1.1.zip`，终端会显示字节数和 SHA-256。ZIP 根目录只含 `manifest.json` 与 `index.html`。源码变动后重新构建，再测试生成的包。复核发布包时，从同一提交的干净目录按锁文件安装依赖、重复构建并对照摘要。
 
-`npm test` 用 Playwright Core 打开 ZIP 内的实际页面，在离线、仅允许脚本的 iframe 中模拟宿主。覆盖旧数据、看板和列管理、卡片字段、筛选排序、保存与冲突恢复、笔记权限变化、主题语言、窄屏和数据上限。若有客户端源码，可额外传入同时包含 `host.html` 和 `sdk.js` 的目录，复用客户端页面桥接和模拟数据。
+`npm test` 用 Playwright Core 打开 ZIP 内的实际页面，在离线、仅允许脚本的 iframe 中模拟宿主。覆盖旧数据、看板和列管理、卡片字段、筛选排序、保存与冲突恢复、笔记权限变化、主题语言、窄屏和数据上限。
+
+终端会打印 950 × 634 窗口、宿主 16 px 下的工具栏、列头、卡片、卡片间距和编辑框尺寸。测试卡片含标题、单行说明、两个标签、优先级和截止日期。测试按浅色、深色、护眼和自定义主色检查实际渲染的背景、主按钮、键盘焦点及文字对比度，并验证编辑时切换主题会保留输入。另用 380 × 640 英文大字模式检查窄屏滚动与表单宽度。
+
+若有客户端源码，可额外传入同时包含 `host.html` 和 `sdk.js` 的目录，复用客户端页面桥接和模拟数据。
 
 ```powershell
 node .\verify.mjs ..\lionote\assets\plugins\page_host
@@ -89,7 +97,7 @@ node .\verify.mjs ..\lionote\assets\plugins\page_host
 将 [Lionote 独立插件工具](https://www.lionote.com/plugin-tools/lionote-plugin.mjs) 保存到项目根目录。构建完成后运行以下命令。自有插件按实际 ID 和版本替换文件名。
 
 ```powershell
-node .\lionote-plugin.mjs check .\studio.project-board-1.1.0.zip
+node .\lionote-plugin.mjs check .\studio.project-board-1.1.1.zip
 node .\lionote-plugin.mjs dev .
 ```
 
