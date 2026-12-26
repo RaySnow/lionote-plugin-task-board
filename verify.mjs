@@ -69,6 +69,11 @@ const archive = unzipSync(readFileSync(join(project, `${zipManifest.id}-${zipMan
 const manifest = JSON.parse(strFromU8(archive['manifest.json']));
 assert.deepEqual(manifest, zipManifest);
 assert.equal(manifest.id, 'studio.project-board');
+assert.equal(manifest.version, JSON.parse(readFileSync(join(project, 'package.json'), 'utf8')).version);
+assert.deepEqual(manifest.permissions.toSorted(), ['notes.linkTitles', 'notes.open', 'notes.pick', 'storage.read', 'storage.write']);
+assert.deepEqual(Object.keys(archive).sort(), ['index.html', 'manifest.json']);
+assert.deepEqual(manifest.platforms, ['windows']);
+assert.equal(manifest.minSdkVersion, '1.0.0');
 assert.equal(manifest.network.enabled, false);
 assert.equal(manifest.contributions[0].slot, 'home.bottomMenu');
 const pageHtml = strFromU8(archive[manifest.views[0].entry]).replace('<head>', '<head><script>' + sdk + '</script>');
@@ -77,7 +82,7 @@ const noteId = number => `91af06a8-08e9-471b-8edc-${String(number).padStart(12, 
 const linkedOriginal = noteId(1);
 const linkedLater = noteId(206);
 const pickedId = noteId(207);
-const existingCards = [{ id: 'old-card', title: '旧卡片', details: '保留说明', noteId: linkedOriginal }];
+const existingCards = [{ id: 'old-card', title: '旧卡片', details: '保留说明', noteId: linkedOriginal, extra: { order: 2 } }];
 const legacyBoard = { id: 'legacy-board', title: '已有项目', columns: [
   { id: 'old-todo', title: '待做', cards: existingCards },
   { id: 'old-done', title: '完成', cards: [] },
@@ -104,6 +109,7 @@ let unsupportedNextRead = false;
 const installedFailure = { error: '操作未完成，请检查当前内容后重试。', code: 'OPERATION_FAILED' };
 const trialConflict = { error: '插件数据已更新，请重新读取', code: 'OPERATION_REJECTED' };
 let pickerResult = null;
+let failNextPick = false;
 let failNextTitles = false;
 let openedNote;
 const titles = new Map([
@@ -155,6 +161,9 @@ try {
           return { value: storage };
         case 'storage.write':
           assert.notEqual(readRevision, undefined, '写入前必须成功读取');
+          const serialized = JSON.stringify(value);
+          assert.ok(Buffer.byteLength(serialized) <= 4 * 1024 * 1024);
+          for (const title of titles.values()) assert.ok(!serialized.includes(title), '笔记标题不得缓存到插件空间');
           if (readRevision !== storageRevision) return conflictError;
           if (failNextWrite) {
             failNextWrite = false;
@@ -176,6 +185,10 @@ try {
           return { value: Object.fromEntries(value.filter(id => titles.has(id)).map(id => [id, titles.get(id)])) };
         }
         case 'notes.pick':
+          if (failNextPick) {
+            failNextPick = false;
+            return installedFailure;
+          }
           return { value: pickerResult };
         case 'notes.open':
           if (!titles.has(value)) return installedFailure;
@@ -189,12 +202,12 @@ try {
   }
 
   const page = await createWindow();
-  async function open(page, readyButton = '新建看板') {
+  async function open(page, readyButton = '新建看板', initialTheme = theme) {
     await page.goto('data:text/html;base64,' + Buffer.from(host).toString('base64'));
     await page.evaluate(({ html, theme }) => {
       window.flutter_inappwebview = { callHandler: window.invoke };
       window.mountPlugin(html, 'project-board-test', theme);
-    }, { html: pageHtml, theme });
+    }, { html: pageHtml, theme: initialTheme });
     const frame = page.frameLocator('iframe');
     await button(frame, readyButton).waitFor();
     return frame;
@@ -213,10 +226,16 @@ try {
   const cardWithTitle = (frame, title) => frame.locator('.board-card').filter({ hasText: title });
   const reloadDraft = '放弃草稿并读取最新版';
 
-  async function addCard(frame, title, action) {
-    await frame.locator('button[title="添加卡片"]').first().click();
+  const field = (frame, name) => frame.getByRole('dialog').last().getByLabel(name, { exact: true });
+  const column = (frame, index) => frame.locator('#board .board-column').nth(index);
+  async function boardAction(frame, label) {
+    await button(frame, '更多操作').click();
+    await button(frame, label).click();
+  }
+
+  async function addCard(frame, title) {
+    await button(column(frame, 0), '添加卡片').first().click();
     await frame.getByLabel('标题', { exact: true }).fill(title);
-    if (action) await frame.getByLabel('操作').selectOption({ label: action });
     await button(frame, '确定').click();
   }
 
@@ -237,6 +256,7 @@ try {
   assert.equal(method('storage.write').length, 0);
   assert.equal(method('notes.linkTitles').length, 0);
   assert.equal(await lane(frame, 0).count(), 0);
+  assert.equal(await button(frame, '新建看板').count(), 1);
   await button(frame, '新建看板').click();
   await frame.getByLabel('名称', { exact: true }).fill('   ');
   await button(frame, '确定').click();
@@ -246,6 +266,7 @@ try {
   await button(frame, '确定').click();
   await lane(frame, 2).waitFor();
   assert.deepEqual(storage.boards[0].columns.map(column => column.cards), [[], [], []]);
+  assert.deepEqual(storage.boards[0].columns.map(column => column.status), ['todo', 'doing', 'done']);
 
   // 看板的扩展字段也计入总字节数，中文输入用 UTF-8 长度计算。
   storage.extra = 'a'.repeat(4 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(storage)) - 500);
@@ -341,18 +362,24 @@ try {
   assert.equal(storage.boards.at(-1).columns[0].cards.length, 0);
 
   const writesBeforePicker = method('storage.write').length;
-  await frame.locator('button[title="添加卡片"]').first().click();
+  await button(column(frame, 0), '添加卡片').first().click();
   await frame.getByLabel('标题', { exact: true }).fill('带关联笔记的卡片');
   await frame.getByLabel('说明', { exact: true }).fill('保留输入 <2026>');
-  await frame.getByLabel('操作').selectOption({ label: '保存并关联笔记' });
-  await button(frame, '确定').click();
+  failNextPick = true;
+  await button(frame, '关联笔记').click();
+  await frame.locator('dialog [role="alert"]').filter({ hasText: installedFailure.error }).waitFor();
+  await button(frame, '关联笔记').click();
   await frame.locator('dialog form:not([inert])').waitFor();
   assert.equal(await frame.getByLabel('标题', { exact: true }).inputValue(), '带关联笔记的卡片');
-  assert.equal(await frame.getByLabel('操作').inputValue(), 'pick');
+  await button(frame, '关联笔记').waitFor();
   assert.equal(await frame.getByLabel('说明', { exact: true }).inputValue(), '保留输入 <2026>');
-  assert.equal(method('notes.pick').length, 1);
+  assert.equal(method('notes.pick').length, 2);
   assert.equal(method('storage.write').length, writesBeforePicker);
   pickerResult = pickedId;
+  await button(frame, '关联笔记').click();
+  await button(frame, '取消关联').waitFor();
+  await frame.getByRole('dialog').getByText('来自笔记选择器', { exact: true }).waitFor();
+  assert.equal(method('storage.write').length, writesBeforePicker);
   await button(frame, '确定').click();
   const newLink = frame.getByRole('link', { name: '来自笔记选择器', exact: true });
   await newLink.waitFor();
@@ -386,22 +413,32 @@ try {
   // 标题读取失败时和用户撤销授权后都应隐藏旧标题，卡片本身仍可编辑。
   const beforeRefresh = method('storage.write').length;
   failNextTitles = true;
-  await button(frame, '刷新笔记标题').click();
+  await boardAction(frame, '刷新笔记标题');
   await newLink.waitFor({ state: 'hidden' });
-  await button(frame, '刷新笔记标题').click();
+  await frame.getByRole('alert').filter({ hasText: '无法刷新笔记标题' }).waitFor();
+  await boardAction(frame, '刷新笔记标题');
   await newLink.waitFor();
   titles.delete(pickedId);
-  await button(frame, '刷新笔记标题').click();
+  await newLink.click();
+  await frame.getByRole('alert').filter({ hasText: '无法打开关联笔记' }).waitFor();
+  await newLink.waitFor({ state: 'hidden' });
+  titles.set(pickedId, '来自笔记选择器');
+  await boardAction(frame, '刷新笔记标题');
+  await newLink.waitFor();
+  titles.delete(pickedId);
+  await boardAction(frame, '刷新笔记标题');
   await newLink.waitFor({ state: 'hidden' });
   assert.equal(method('storage.write').length, beforeRefresh);
   assert.equal(storage.boards.at(-1).columns[0].cards[0].noteId, pickedId);
   await cardWithTitle(frame, '带关联笔记的卡片').click();
-  await frame.getByLabel('操作').waitFor();
+  await button(frame, '取消关联').waitFor();
+  assert.ok(!(await frame.locator('body').innerText()).includes('来自笔记选择器'));
   assert.equal(await frame.getByRole('option', { name: '打开关联笔记', exact: true }).count(), 0);
-  await frame.getByLabel('操作').selectOption({ label: '取消关联' });
+  await button(frame, '取消关联').click();
+  assert.equal(storage.boards.at(-1).columns[0].cards[0].noteId, pickedId);
   await button(frame, '确定').click();
   await frame.locator('dialog').waitFor({ state: 'hidden' });
-  await button(frame, '刷新笔记标题').waitFor();
+  await button(frame, '更多操作').waitFor();
   assert.ok(!storage.boards.at(-1).columns[0].cards[0].noteId);
   assert.equal(storage.boards.at(-1).columns[0].cards[0].details, '保留输入 <2026>');
 
@@ -471,10 +508,171 @@ try {
   await cardWithTitle(trial, '第二次更新后的卡片').waitFor();
   assert.equal(await cardWithTitle(trial, '试用窗口的草稿').count(), 0);
 
+  // 无扩展字段的旧卡片可直接编辑。筛选后拖动要按真实卡片定位，保留隐藏卡片和扩展字段。
+  const beforeEdit = structuredClone(storage.boards.slice(1));
+  frame = await open(page);
+  await cardWithTitle(frame, '旧卡片').click();
+  assert.equal(await field(frame, '优先级').inputValue(), '');
+  assert.equal(await field(frame, '截止日期').inputValue(), '');
+  assert.equal(await field(frame, '标签').inputValue(), '');
+  await field(frame, '优先级').selectOption('high');
+  await field(frame, '截止日期').fill('2024-02-29');
+  await field(frame, '标签').fill(' 设计，测试, 设计, , ');
+  await button(frame, '确定').click();
+  await cardWithTitle(frame, '旧卡片').locator('.priority[data-priority="high"]').waitFor();
+  await cardWithTitle(frame, '旧卡片').locator('.due.overdue[data-due="2024-02-29"]').waitFor();
+  assert.deepEqual(await cardWithTitle(frame, '旧卡片').locator('.card-tag').allTextContents(), ['设计', '测试']);
+  const enriched = storage.boards[0].columns[0].cards[0];
+  assert.deepEqual(enriched, { ...existingCards[0], priority: 'high', due: '2024-02-29', tags: ['设计', '测试'] });
+  assert.deepEqual(storage.boards.slice(1), beforeEdit);
+  await addCard(frame, '隐藏项');
+  await cardWithTitle(frame, '隐藏项').waitFor();
+  await addCard(frame, '末尾项');
+  await cardWithTitle(frame, '末尾项').click();
+  await field(frame, '优先级').selectOption('medium');
+  await field(frame, '标签').fill('测试');
+  await button(frame, '确定').click();
+  await cardWithTitle(frame, '末尾项').locator('.priority[data-priority="medium"]').waitFor();
+  const search = frame.getByRole('searchbox', { name: '搜索卡片' });
+  const beforeFilters = method('storage.write').length;
+  await search.fill('改名后的原关联');
+  await cardWithTitle(frame, '旧卡片').waitFor();
+  assert.equal(await frame.locator('.board-card').count(), 1);
+  await search.fill('保留说明');
+  await cardWithTitle(frame, '旧卡片').waitFor();
+  assert.equal(await frame.locator('.board-card').count(), 1);
+  await search.fill('测试');
+  await cardWithTitle(frame, '末尾项').waitFor();
+  assert.equal(await frame.locator('.board-card').count(), 2);
+  assert.equal(await column(frame, 0).locator('.board-count').textContent(), '2/3');
+  await search.fill('找不到这张卡');
+  await frame.locator('.board-card').first().waitFor({ state: 'hidden' });
+  await button(frame, '清空筛选').click();
+  assert.equal(await search.inputValue(), '');
+  await button(frame, '筛选').click();
+  await frame.getByLabel('标签', { exact: true }).selectOption({ label: '测试' });
+  await frame.getByLabel('优先级', { exact: true }).selectOption('high');
+  await cardWithTitle(frame, '末尾项').waitFor({ state: 'hidden' });
+  assert.equal(await frame.locator('.board-card').count(), 1);
+  await frame.getByLabel('优先级', { exact: true }).selectOption('');
+  await button(frame, '完成').click();
+  await cardWithTitle(frame, '末尾项').waitFor();
+  assert.equal(method('storage.write').length, beforeFilters);
+  await cardWithTitle(frame, '末尾项').dragTo(cardWithTitle(frame, '旧卡片'), { targetPosition: { x: 12, y: 3 } });
+  await lane(frame, 0).locator('.board-card strong').first().filter({ hasText: '末尾项' }).waitFor();
+  assert.deepEqual(storage.boards[0].columns[0].cards.map(card => card.title), ['末尾项', '旧卡片', '隐藏项']);
+  await dragCard(frame, '旧卡片', 1);
+  await cardWithTitle(lane(frame, 1), '旧卡片').waitFor();
+  assert.deepEqual(storage.boards[0].columns[1].cards, [enriched]);
+  // 旧列未记录状态，按标题识别。移动到完成列只改变展示，保存的截止日期仍在。
+  assert.equal(await column(frame, 1).getAttribute('data-status'), 'done');
+  assert.equal(await lane(frame, 1).locator('.due').getAttribute('data-due'), enriched.due);
+  assert.equal(await lane(frame, 1).locator('.due.overdue, .due.today').count(), 0);
+  await changeBoard(frame, '发布 <2026>');
+  await changeBoard(frame, '已有项目');
+  await cardWithTitle(frame, '隐藏项').waitFor();
+  frame = await open(page);
+  await button(column(frame, 1), '列操作').click();
+  await button(frame, '重命名列').click();
+  assert.equal(await field(frame, '列状态').inputValue(), 'done');
+  await field(frame, '列状态').selectOption('doing');
+  await button(frame, '确定').click();
+  await lane(frame, 1).locator('.due.overdue').waitFor();
+  assert.equal(storage.boards[0].columns[1].status, 'doing');
+  await button(column(frame, 1), '列操作').click();
+  await button(frame, '重命名列').click();
+  await field(frame, '列状态').selectOption('done');
+  await button(frame, '确定').click();
+  await lane(frame, 1).locator('.due.overdue').waitFor({ state: 'hidden' });
+  assert.equal(storage.boards[0].columns[1].status, 'done');
+  await cardWithTitle(lane(frame, 1), '旧卡片').click();
+  assert.equal(await field(frame, '优先级').inputValue(), 'high');
+  assert.equal(await field(frame, '截止日期').inputValue(), '2024-02-29');
+  await field(frame, '优先级').selectOption('low');
+  await field(frame, '截止日期').fill('');
+  await field(frame, '标签').fill('');
+  await field(frame, '所在列').selectOption({ index: 0 });
+  await button(frame, '确定').click();
+  await lane(frame, 0).locator('.priority[data-priority="low"]').waitFor();
+  assert.deepEqual(storage.boards[0].columns[0].cards.at(-1), { ...enriched, priority: 'low', due: '', tags: [] });
+  assert.deepEqual(storage.boards[1], largeBoard);
+
+  // 新建、改名和删除。取消确认时保持原数据。
+  await boardAction(frame, '重命名看板');
+  await field(frame, '名称').fill('重命名项目');
+  await field(frame, '名称').press('Enter');
+  await frame.getByRole('option', { name: '重命名项目' }).waitFor({ state: 'attached' });
+  await button(frame, '添加列').click();
+  await field(frame, '名称').fill('临时列');
+  await button(frame, '确定').click();
+  await column(frame, 1).getByText('临时列', { exact: true }).waitFor();
+  assert.equal(storage.boards[0].columns[1].status, 'todo');
+  await button(column(frame, 1), '列操作').click();
+  await button(frame, '重命名列').click();
+  await field(frame, '名称').fill('待复核');
+  await field(frame, '列状态').selectOption('doing');
+  await button(frame, '确定').click();
+  await column(frame, 1).getByText('待复核', { exact: true }).waitFor();
+  await button(column(frame, 1), '列操作').click();
+  await button(frame, '向左移动').click();
+  await column(frame, 0).getByText('待复核', { exact: true }).waitFor();
+  assert.equal(await column(frame, 0).getAttribute('data-status'), 'doing');
+  assert.deepEqual(storage.boards[0].columns[1].cards.map(card => card.title), ['末尾项', '隐藏项', '旧卡片']);
+  await button(column(frame, 0), '列操作').click();
+  assert.equal(await button(frame, '向左移动').count(), 0);
+  await button(frame, '向右移动').click();
+  await column(frame, 1).getByText('待复核', { exact: true }).waitFor();
+  await button(column(frame, 1), '列操作').click();
+  await button(frame, '向右移动').click();
+  await column(frame, 2).getByText('待复核', { exact: true }).waitFor();
+  frame = await open(page);
+  await column(frame, 2).getByText('待复核', { exact: true }).waitFor();
+  assert.equal(await column(frame, 2).getAttribute('data-status'), 'doing');
+  assert.equal(storage.boards[0].columns[2].status, 'doing');
+  await button(column(frame, 2), '列操作').click();
+  assert.equal(await button(frame, '向右移动').count(), 0);
+  await button(frame, '删除空列').click();
+  await button(frame, '确定').click();
+  await column(frame, 2).waitFor({ state: 'hidden' });
+  assert.deepEqual(storage.boards[0].columns.map(column => column.title), ['待做', '完成']);
+  const beforeDelete = method('storage.write').length;
+  await cardWithTitle(frame, '隐藏项').click();
+  await button(frame, '删除卡片').click();
+  await button(frame.getByRole('dialog').last(), '取消').click();
+  assert.equal(method('storage.write').length, beforeDelete);
+  await button(frame, '删除卡片').click();
+  await button(frame.getByRole('dialog').last(), '确定').click();
+  await cardWithTitle(frame, '隐藏项').waitFor({ state: 'hidden' });
+  assert.deepEqual(storage.boards[0].columns[0].cards.map(card => card.title), ['末尾项', '旧卡片']);
+  const otherBoards = structuredClone(storage.boards.slice(1));
+  await boardAction(frame, '删除看板');
+  await button(frame, '取消').click();
+  assert.equal(method('storage.write').length, beforeDelete + 1);
+  await boardAction(frame, '删除看板');
+  await button(frame, '确定').click();
+  await frame.getByRole('option', { name: '重命名项目' }).waitFor({ state: 'detached' });
+  assert.deepEqual(storage.boards, otherBoards);
+
+  await page.setViewportSize({ width: 380, height: 640 });
+  frame = await open(page, 'New board', { ...theme, lang: 'en-US', mode: 'dark', css: {
+    ...theme.css, bg: '#151515', panel: '#323232', text: '#eeeeee', size: '18px',
+  } });
+  await frame.getByLabel('Select board').selectOption({ label: '发布 <2026>' });
+  await frame.getByRole('searchbox', { name: 'Search cards' }).waitFor();
+  assert.ok(await frame.locator('#board').evaluate(el => el.scrollWidth > el.clientWidth));
+  assert.ok(await frame.locator('html').evaluate(el => el.scrollWidth <= el.clientWidth));
+  await cardWithTitle(frame, firstWindowCard).click();
+  await field(frame, 'Priority').waitFor();
+  assert.ok(await frame.getByRole('dialog').evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.left >= 0 && rect.right <= innerWidth && el.scrollWidth <= el.clientWidth;
+  }));
+  await button(frame, 'Cancel').click();
+
   assert.deepEqual([...new Set(calls.map(call => call.method))].sort(), [...manifest.permissions].sort());
   assert.deepEqual(browserErrors, []);
   assert.deepEqual(httpRequests, []);
-  console.log('通过：关联标题去重及顺序分批（200 + 6）、普通保存失败原快照重试、正式安装及隔离试用冲突、重读失败及格式不支持时保留草稿、重读后重新保存且保留两个窗口的已保存修改、空数据建板、4 MiB 字节限制、启动重读、同列排序、跨列拖卡、移动对话框、旧数据保存、取消选择保留输入、标题刷新和撤销关联、笔记关联和打开、关页重开、深色主题、无 HTTP/HTTPS 请求。');
+  console.log('通过：旧数据兼容、看板列卡片增删改、优先级和日期标签、搜索与组合筛选、筛选下排序和跨列拖动、移动对话框、4 MiB 边界、失败重试与双窗口冲突、重读失败恢复、206 篇笔记标题去重分批、选择取消与失败、打开与撤销授权、重开、深色大字与英文窄屏、离线权限。');
 } finally {
   await browser.close();
 }

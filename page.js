@@ -1,5 +1,6 @@
 import { clearBoard, renderBoard } from './board.js';
-import { $, action, form, report, select, tr, uid } from './common.js';
+import { $, action, columnStatus, ctl, form, popover, report, select, tr, uid } from './common.js';
+import { icon } from './icons.js';
 
 const maxTitleBatch = 200;
 const maxBytes = 4 * 1024 * 1024;
@@ -33,7 +34,10 @@ async function readState() {
     if (!validItems(board.columns) || !board.columns.every(column =>
       validItems(column.cards, ids) && column.cards.every(card =>
         (card.details == null || typeof card.details === 'string') &&
-        (card.noteId == null || typeof card.noteId === 'string')
+        (card.noteId == null || typeof card.noteId === 'string') &&
+        (card.priority == null || ['', 'high', 'medium', 'low'].includes(card.priority)) &&
+        (card.due == null || card.due === '' || (typeof card.due === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(card.due))) &&
+        (card.tags == null || (Array.isArray(card.tags) && card.tags.every(tag => typeof tag === 'string')))
       )
     )) throw Error(tr('看板格式不受支持', 'Unsupported board format'));
   }
@@ -98,6 +102,7 @@ async function load() {
     }
     try {
       state = await readState();
+      clearFilters();
       pendingSave = null;
     } catch (error) {
       const prefix = pendingSave
@@ -118,6 +123,7 @@ async function save(update, nextId = activeId) {
   if (new TextEncoder().encode(JSON.stringify(draft)).byteLength > maxBytes) {
     throw Error(tr('看板数据超过 4 MiB，请减少内容后再保存。', 'Board data exceeds 4 MiB. Reduce the content and save again.'));
   }
+  if (nextId !== activeId) clearFilters();
   pendingSave = { draft, nextId, reloadRequired: false };
   await saveDraft();
 }
@@ -160,26 +166,43 @@ function nameField(value) {
   return {key: 'name', label: tr('名称', 'Name'), value, required: true};
 }
 
+function listStatuses() {
+  return [
+    ['todo', tr('待做', 'To do')],
+    ['doing', tr('进行中', 'In progress')],
+    ['done', tr('完成', 'Done')],
+  ];
+}
+
 function editBoard(board) {
   return form(tr('看板名称', 'Board name'), [nameField(board?.title)], ({name}) => {
     const id = board?.id ?? uid();
     return save((boards, selected) => {
       if (board) selected.title = name.trim();
       else {
-        const titles = [tr('待做', 'To do'), tr('进行中', 'In progress'), tr('完成', 'Done')];
-        boards.push({id, title: name.trim(), columns: titles.map(title => ({id: uid(), title, cards: []}))});
+        const columns = listStatuses().map(([status, title]) => ({id: uid(), title, status, cards: []}));
+        boards.push({id, title: name.trim(), columns});
       }
     }, id);
   });
 }
 
 function editColumn(column) {
-  return form(tr('列名称', 'List name'), [nameField(column?.title)], ({name}) =>
-    save((_, board) => {
-      if (column) board.columns.find(item => item.id === column.id).title = name.trim();
-      else board.columns.push({id: uid(), title: name.trim(), cards: []});
-    })
-  );
+  const heading = column ? tr('编辑列', 'Edit list') : tr('添加列', 'Add list');
+  return form(heading, [
+    nameField(column?.title),
+    {key: 'status', label: tr('列状态', 'List status'), options: listStatuses(),
+      value: column ? columnStatus(column) : 'todo'},
+  ], ({name, status}) => save((_, board) => {
+    const title = name.trim();
+    if (column) {
+      Object.assign(board.columns.find(item => item.id === column.id), {title, status});
+      return;
+    }
+    const firstDone = board.columns.findIndex(item => columnStatus(item) === 'done');
+    const index = status === 'done' || firstDone < 0 ? board.columns.length : firstDone;
+    board.columns.splice(index, 0, {id: uid(), title, status, cards: []});
+  }));
 }
 
 async function move(card, destination, before) {
@@ -193,52 +216,232 @@ async function move(card, destination, before) {
   });
 }
 
+function priorities() {
+  return [['high', tr('高', 'High')], ['medium', tr('中', 'Medium')], ['low', tr('低', 'Low')]];
+}
+
+function confirmDelete(title, description) {
+  return form(title, [], null, {description, danger: true});
+}
+
 function editCard(column, card) {
-  const commands = [['edit', tr('保存卡片', 'Save card')], ['pick', tr('保存并关联笔记', 'Save and link note')]];
-  if (card?.noteId) {
-    commands.push(['unlink', tr('取消关联', 'Unlink from this card')]);
+  let noteId = card?.noteId ?? null;
+  let noteTitle = noteTitles.get(noteId);
+  function noteField(parent, run) {
+    const row = ctl('div');
+    row.className = 'note-actions';
+    parent.append(row);
+    function update() {
+      row.replaceChildren();
+      if (noteId) {
+        const title = noteTitle?.trim() || tr('已关联笔记', 'Linked note');
+        row.append(icon('note'), ctl('span', title));
+        action(row, tr('取消关联', 'Unlink'), () => {
+          noteId = null;
+          update();
+        }, 'close');
+        return;
+      }
+      action(row, tr('关联笔记', 'Link note'), () => run(async () => {
+        const picked = await lionote.call('notes.pick');
+        if (picked === null) return;
+        if (!hasText(picked)) throw Error(tr('无法识别所选笔记。', 'Invalid note selection.'));
+        // 预览仅属于本次编辑。保存后仍要按最新授权重新读取。
+        const response = await lionote.call('notes.linkTitles', [picked]);
+        noteTitle = response && Object.hasOwn(response, picked) && typeof response[picked] === 'string'
+          ? response[picked] : '';
+        noteId = picked;
+        update();
+      }), 'note');
+    }
+    update();
   }
-  if (card) commands.push(['delete', tr('删除卡片', 'Delete card')]);
-  return form(tr('卡片', 'Card'), [
+
+  async function remove() {
+    if (!await confirmDelete(tr('删除这张卡片？', 'Delete this card?'), card.title)) return false;
+    await save((_, board) => {
+      const source = board.columns.find(item => item.id === column.id);
+      source.cards.splice(source.cards.findIndex(item => item.id === card.id), 1);
+    });
+    return true;
+  }
+
+  return form(card ? tr('编辑卡片', 'Edit card') : tr('添加卡片', 'Add card'), [
     {key: 'title', label: tr('标题', 'Title'), value: card?.title, required: true},
     {key: 'details', label: tr('说明', 'Details'), type: 'textarea', value: card?.details},
-    {key: 'column', label: tr('所在列', 'List'), options: current().columns.map(c => [c.id, c.title]), value: column.id},
-    {key: 'command', label: tr('操作', 'Action'), options: commands, value: 'edit'}
-  ], async values => {
-    const {command, title, details} = values;
-    if (command === 'delete' && !await form(tr('删除这张卡片？', 'Delete this card?'), [])) return false;
-    let noteId = card?.noteId ?? null;
-    if (command === 'pick') {
-      noteId = await lionote.call('notes.pick');
-      if (noteId === null) return false;
-      if (!hasText(noteId)) throw Error(tr('无法识别所选笔记。', 'Invalid note selection.'));
-    }
-    if (command === 'unlink') noteId = null;
-    await save((_, board) => {
+    [
+      {key: 'column', label: tr('所在列', 'List'), options: current().columns.map(c => [c.id, c.title]), value: column.id},
+      {key: 'priority', label: tr('优先级', 'Priority'), options: [['', tr('无', 'None')], ...priorities()], value: card?.priority},
+      {key: 'due', label: tr('截止日期', 'Due date'), type: 'date', value: card?.due},
+    ],
+    {key: 'tags', label: tr('标签', 'Tags'), value: card?.tags?.join(', '),
+      placeholder: tr('多个标签用逗号分隔', 'Separate tags with commas')},
+  ], values => {
+    const {title, details, priority, due} = values;
+    const tags = [...new Set(values.tags.split(/[,，]/).map(tag => tag.trim()).filter(Boolean))];
+    return save((_, board) => {
       const source = board.columns.find(item => item.id === column.id);
       const index = source.cards.findIndex(item => item.id === card?.id);
       if (index >= 0) source.cards.splice(index, 1);
-      if (command === 'delete') return;
       const target = board.columns.find(item => item.id === values.column);
       const position = target === source && index >= 0 ? index : target.cards.length;
-      target.cards.splice(position, 0, {...card, id: card?.id ?? uid(), title: title.trim(), details, noteId});
+      target.cards.splice(position, 0, {
+        ...card, id: card?.id ?? uid(), title: title.trim(), details, noteId, priority, due, tags,
+      });
     });
-  });
+  }, {extra: noteField, remove: card && remove});
 }
 
 function columnHeader(element, column) {
-  action(element, '+', () => editCard(column, null)).title = tr('添加卡片', 'Add card');
-  action(element, '✎', () => editColumn(column)).title = tr('重命名列', 'Rename list');
-  if (!column.cards.length && current().columns.length > 1) {
-    action(element, '×', async () => {
-      if (await form(tr('删除这个空列？', 'Delete empty list?'), [])) {
-        await save((_, board) => board.columns.splice(board.columns.findIndex(item => item.id === column.id), 1));
-      }
-    }).title = tr('删除空列', 'Delete empty list');
-  }
+  action(element, tr('添加卡片', 'Add card'), () => editCard(column), 'plus', 'icon-button');
+  popover(element, tr('列操作', 'List actions'), 'more', (panel, close) => {
+    action(panel, tr('重命名列', 'Rename list'), () => {
+      close();
+      return editColumn(column);
+    }, 'edit');
+    const index = current().columns.indexOf(column);
+    function moveColumn(offset) {
+      close();
+      return save((_, board) => {
+        const [item] = board.columns.splice(index, 1);
+        board.columns.splice(index + offset, 0, item);
+      });
+    }
+    if (index > 0) action(panel, tr('向左移动', 'Move left'), () => moveColumn(-1), 'left');
+    if (index < current().columns.length - 1) {
+      action(panel, tr('向右移动', 'Move right'), () => moveColumn(1), 'right');
+    }
+    if (!column.cards.length && current().columns.length > 1) {
+      action(panel, tr('删除空列', 'Delete empty list'), async () => {
+        close();
+        if (await confirmDelete(tr('删除这个空列？', 'Delete empty list?'), column.title)) {
+          await save((_, board) => board.columns.splice(board.columns.findIndex(item => item.id === column.id), 1));
+        }
+      }, 'trash', 'danger');
+    }
+  });
 }
 
+function boardMenu(panel, close, board) {
+  action(panel, tr('重命名看板', 'Rename board'), () => {
+    close();
+    return editBoard(board);
+  }, 'edit');
+  if (linkedIds().length) {
+    action(panel, tr('刷新笔记标题', 'Refresh note titles'), () => {
+      close();
+      return runBusy(refreshNoteTitles);
+    }, 'refresh');
+  }
+  action(panel, tr('删除看板', 'Delete board'), async () => {
+    close();
+    if (await confirmDelete(tr('删除这个看板及其中的卡片？', 'Delete this board and all its cards?'), board.title)) {
+      await save(items => items.splice(items.findIndex(item => item.id === board.id), 1));
+    }
+  }, 'trash', 'danger');
+}
+
+let query = '';
+let priorityFilter = '';
+let tagFilter = '';
+
+function clearFilters() {
+  query = priorityFilter = tagFilter = '';
+}
+
+function matches(card) {
+  if (priorityFilter && priorityFilter !== card.priority) return false;
+  if (tagFilter && !card.tags?.includes(tagFilter)) return false;
+  if (!query) return true;
+  return [card.title, card.details, noteTitles.get(card.noteId), ...(card.tags ?? [])]
+    .some(text => text?.toLowerCase().includes(query));
+}
+
+function toolbar(bar, boards, board) {
+  const picker = ctl('div');
+  picker.className = 'board-picker';
+  picker.append(icon('board', 20));
+  select(picker, tr('选择看板', 'Select board'), boards.map(item => [item.id, item.title]), board.id, id => {
+    activeId = id;
+    clearFilters();
+    render();
+    $('toolbar').querySelector('select')?.focus();
+  });
+  action(picker, tr('新建看板', 'New board'), () => editBoard(null), 'plus', 'icon-button');
+
+  const actions = ctl('div');
+  actions.className = 'toolbar-actions';
+  bar.append(picker, actions);
+  const box = ctl('div');
+  box.className = 'search-box';
+  const search = ctl('input');
+  search.type = 'search';
+  search.placeholder = tr('搜索卡片', 'Search cards');
+  search.setAttribute('aria-label', search.placeholder);
+  search.value = query;
+  box.append(icon('search'), search);
+  actions.append(box);
+
+  const tags = new Set();
+  for (const column of board.columns) {
+    for (const card of column.cards) {
+      for (const tag of card.tags ?? []) tags.add(tag);
+    }
+  }
+  if (!tags.has(tagFilter)) tagFilter = '';
+  const filter = popover(actions, tr('筛选', 'Filter'), 'filter', (panel, close) => {
+    function field(label, options, value, apply) {
+      const wrapper = ctl('label', label);
+      select(wrapper, label, options, value, selection => {
+        apply(selection);
+        update();
+      });
+      panel.append(wrapper);
+    }
+    field(tr('优先级', 'Priority'), [['', tr('全部优先级', 'All priorities')], ...priorities()],
+      priorityFilter, value => { priorityFilter = value; });
+    field(tr('标签', 'Tag'), [['', tr('全部标签', 'All tags')], ...[...tags].sort().map(tag => [tag, tag])],
+      tagFilter, value => { tagFilter = value; });
+    action(panel, tr('完成', 'Done'), close, 'check', 'primary');
+  }, '');
+  const reset = action(actions, tr('清空筛选', 'Clear filters'), () => {
+    clearFilters();
+    search.value = '';
+    update();
+    search.focus();
+  }, 'close');
+  action(actions, tr('添加列', 'Add list'), () => editColumn(null), 'plus', 'primary');
+  popover(actions, tr('更多操作', 'More actions'), 'more', (panel, close) => boardMenu(panel, close, board));
+
+  function updateControls() {
+    filter.classList.toggle('active', !!(priorityFilter || tagFilter));
+    reset.hidden = !(query || priorityFilter || tagFilter);
+  }
+  function update() {
+    updateControls();
+    draw(board);
+  }
+  search.oninput = () => {
+    query = search.value.trim().toLowerCase();
+    update();
+  };
+  updateControls();
+}
+
+function emptyState(content) {
+  const empty = ctl('div');
+  empty.className = 'empty-state';
+  empty.append(icon('board', 42),
+    ctl('h2', tr('创建第一个看板', 'Create your first board')),
+    ctl('p', tr('从待做、进行中、完成三列开始，添加卡片并关联笔记。',
+      'Start with To do, In progress and Done. Add cards and link your notes.')));
+  action(empty, tr('新建看板', 'New board'), () => editBoard(null), 'plus', 'primary');
+  content.append(empty);
+}
+
+let renderedLanguage;
 function render() {
+  renderedLanguage = document.documentElement.lang;
   clearBoard();
   const bar = $('toolbar');
   const content = $('content');
@@ -249,7 +452,10 @@ function render() {
     action(bar, tr('重试读取', 'Retry load'), load);
     return;
   }
-  if (!current()) activeId = state.boards[0]?.id;
+  if (!current()) {
+    activeId = state.boards[0]?.id;
+    clearFilters();
+  }
   const boards = pendingSave?.draft.boards ?? state.boards;
   const board = boards.find(item => item.id === (pendingSave ? pendingSave.nextId : activeId)) ?? boards[0];
   if (pendingSave) {
@@ -260,28 +466,18 @@ function render() {
     }
     if (!pendingSave.reloadRequired) action(bar, tr('重试保存', 'Retry save'), saveDraft);
     action(bar, tr('放弃草稿并读取最新版', 'Discard draft and load latest'), load);
+  } else if (board) {
+    toolbar(bar, boards, board);
   } else {
-    if (board) select(bar, tr('选择看板', 'Select board'), boards.map(item => [item.id, item.title]), board.id, id => {
-      activeId = id;
-      render();
-    });
-    action(bar, tr('新建看板', 'New board'), () => editBoard(null));
-    if (board) {
-      action(bar, tr('添加列', 'Add list'), () => editColumn(null));
-      action(bar, tr('重命名看板', 'Rename board'), () => editBoard(board));
-      action(bar, tr('删除看板', 'Delete board'), async () => {
-        if (await form(tr('删除这个看板及其中的卡片？', 'Delete this board and all its cards?'), [])) {
-          await save(items => items.splice(items.findIndex(item => item.id === board.id), 1));
-        }
-      });
-      if (linkedIds().length) action(bar, tr('刷新笔记标题', 'Refresh note titles'), () => runBusy(refreshNoteTitles));
-    }
+    emptyState(content);
   }
-  if (!board) {
-    content.textContent = tr('新建看板后可以添加卡片。', 'Create a board to add cards.');
-    return;
-  }
+  if (board) draw(board);
+}
+
+function draw(board) {
   renderBoard(board.columns, {
+    matches: !pendingSave && (query || priorityFilter || tagFilter) ? matches : null,
+    add: column => editCard(column),
     click: (card, column) => editCard(column, card),
     drop: move,
     header: columnHeader,
@@ -295,4 +491,12 @@ function render() {
   });
 }
 
+// 宿主可在页面打开后切换语言。编辑时等对话框关闭，避免丢失未保存的输入。
+function updateLanguage() {
+  if (state && !busy && renderedLanguage !== document.documentElement.lang && !document.querySelector('dialog[open]')) {
+    render();
+  }
+}
+window.addEventListener('lionote-theme', updateLanguage);
+document.addEventListener('close', updateLanguage, true);
 lionote.ready.then(load).catch(report);

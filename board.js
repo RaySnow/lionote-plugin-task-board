@@ -1,4 +1,5 @@
-import { report, tr } from './common.js';
+import { icon } from './icons.js';
+import { columnStatus, report, tr } from './common.js';
 
 let boardRoot;
 let disposeDrag;
@@ -37,8 +38,8 @@ function moveDialog(columns, source, card, drop) {
   const body = node('div', 'board-dialog');
   const list = node('select', '');
   const position = node('select', '');
-  for (const [index, column] of columns.entries()) {
-    list.add(new Option(column.title, String(index), false, column === source));
+  for (const column of columns) {
+    list.add(new Option(column.title, column.id, false, column === source));
   }
   function updatePositions() {
     const target = columns[list.selectedIndex];
@@ -61,7 +62,9 @@ function moveDialog(columns, source, card, drop) {
   footer.append(button('', tr('取消', 'Cancel'), () => dialog.close()), confirm);
   const heading = node('h2', '', tr('移动卡片', 'Move card'));
   dialog.setAttribute('aria-label', heading.textContent);
-  body.append(heading, destination, order, footer);
+  const subtitle = node('p', 'move-title', card.title);
+  confirm.className = 'primary';
+  body.append(heading, subtitle, destination, order, footer);
   dialog.append(body);
   dialog.addEventListener('close', () => {
     dialog.remove();
@@ -75,19 +78,81 @@ function moveDialog(columns, source, card, drop) {
   dialog.showModal();
 }
 
+function renderTags(tags) {
+  const group = node('span', 'card-tags');
+  for (const tag of tags.slice(0, 3)) {
+    // 以内容分色，跨列或刷新后同一标签保持同色。
+    let hash = 0;
+    for (const ch of tag) hash = (hash * 31 + ch.codePointAt(0)) & 0xffff;
+    const badge = node('span', 'card-tag', tag);
+    badge.dataset.tone = hash % 5;
+    badge.title = tag;
+    group.append(badge);
+  }
+  if (tags.length > 3) {
+    const extra = node('span', 'card-tag', '+' + (tags.length - 3));
+    extra.title = tags.slice(3).join('、');
+    group.append(extra);
+  }
+  return group;
+}
+
+function dueDate(due, completed) {
+  const date = new Date();
+  const today = [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'),
+    String(date.getDate()).padStart(2, '0')].join('-');
+  const value = node('span', 'due');
+  value.dataset.due = due;
+  let label = due;
+  if (!completed && due === today) {
+    value.classList.add('today');
+    label = tr('今天', 'Today');
+  } else if (!completed && due < today) {
+    value.classList.add('overdue');
+    label = tr('逾期 ', 'Overdue ') + due.slice(5);
+    if (due.slice(0, 4) !== today.slice(0, 4)) label = tr('逾期 ', 'Overdue ') + due;
+  } else if (due.slice(0, 4) === today.slice(0, 4)) {
+    label = due.slice(5);
+  }
+  value.title = tr('截止日期 ', 'Due ') + due;
+  value.append(icon('calendar', 14), label);
+  return value;
+}
+
 function cardView(card, column, columns, {click, drop, noteLink}) {
   const item = node('div', 'board-item');
+  item.dataset.id = card.id;
   const edit = button('board-card', '', () => click(card, column));
-  edit.append(node('strong', '', card.title));
+  if (Array.isArray(card.tags) && card.tags.length) edit.append(renderTags(card.tags));
+  const heading = node('strong', '', card.title);
+  heading.title = card.title;
+  edit.append(heading);
   if (card.details) edit.append(node('small', '', card.details));
-  const move = button('board-move', '↔', () => moveDialog(columns, column, card, drop));
+  const priority = new Map([
+    ['high', tr('高优先级', 'High')],
+    ['medium', tr('中优先级', 'Medium')],
+    ['low', tr('低优先级', 'Low')],
+  ]);
+  const meta = node('span', 'card-meta');
+  if (priority.has(card.priority)) {
+    const level = node('span', 'priority', priority.get(card.priority));
+    level.dataset.priority = card.priority;
+    level.prepend(icon(card.priority, 14));
+    meta.append(level);
+  }
+  if (card.due) meta.append(dueDate(card.due, columnStatus(column) === 'done'));
+  if (meta.childElementCount) edit.append(meta);
+  const move = button('board-move icon-button', '', () => moveDialog(columns, column, card, drop));
+  move.append(icon('move', 15));
   move.title = tr('移动卡片', 'Move card');
   move.setAttribute('aria-label', move.title + ' ' + card.title);
   item.append(edit, move);
   const link = noteLink?.(card);
   if (link) {
     // 只通过宿主回调打开笔记，标题作为纯文本显示。
-    const open = button('board-card-note', link.title, () => link.open());
+    const open = button('board-card-note', '', () => link.open());
+    open.append(icon('note', 15), node('span', '', link.title), icon('arrow', 13));
+    open.title = link.title;
     open.setAttribute('role', 'link');
     item.append(open);
   }
@@ -102,6 +167,8 @@ function enableDrag(root, lanes, cards, drop) {
   let lane;
   let marker;
   let frame;
+  let ghost;
+  let offsetX, offsetY;
   let x, y;
 
   function resetTarget() {
@@ -113,6 +180,9 @@ function enableDrag(root, lanes, cards, drop) {
 
   function finish() {
     resetTarget();
+    ghost?.remove();
+    ghost = null;
+    root.classList.remove('dragging');
     source?.classList.remove('is-dragging');
     if (handle?.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
     document.removeEventListener('keydown', onKeyDown);
@@ -137,11 +207,13 @@ function enableDrag(root, lanes, cards, drop) {
 
   // 捕获指针后事件目标始终是原卡片，按坐标寻找滚动后的实际落点。
   function laneAt(px, py) {
-    const target = document.elementFromPoint(px, py)?.closest('.board-lane');
+    const hit = document.elementFromPoint(px, py);
+    const target = hit?.closest('.board-lane') ?? hit?.closest('.board-column')?.querySelector('.board-lane');
     return lanes.has(target) ? target : null;
   }
 
   function preview() {
+    ghost.style.transform = 'translate3d(' + (x - offsetX) + 'px,' + (y - offsetY) + 'px,0) rotate(1.5deg)';
     const target = laneAt(x, y);
     if (target !== lane) {
       resetTarget();
@@ -186,6 +258,16 @@ function enableDrag(root, lanes, cards, drop) {
     if (!source) {
       if (Math.hypot(event.clientX - x, event.clientY - y) < 5) return;
       source = handle.closest('.board-item');
+      const rect = source.getBoundingClientRect();
+      offsetX = x - rect.left;
+      offsetY = y - rect.top;
+      ghost = source.cloneNode(true);
+      ghost.className = 'drag-preview';
+      ghost.style.width = rect.width + 'px';
+      ghost.inert = true;
+      ghost.setAttribute('aria-hidden', 'true');
+      document.body.append(ghost);
+      root.classList.add('dragging');
       source.classList.add('is-dragging');
       suppressClick = true;
     }
@@ -239,19 +321,34 @@ export function renderBoard(columns, callbacks) {
     for (const control of actions.querySelectorAll('button[title]')) {
       control.setAttribute('aria-label', control.title);
     }
-    header.append(node('strong', '', column.title), actions);
+    const title = node('strong', '', column.title);
+    title.title = column.title;
+    section.dataset.status = columnStatus(column);
+    const status = icon({todo: 'circle', doing: 'progress', done: 'done'}[section.dataset.status], 18);
+    status.classList.add('list-state');
+    const visible = callbacks.matches ? column.cards.filter(callbacks.matches) : column.cards;
+    const count = node('span', 'board-count', callbacks.matches
+      ? visible.length + '/' + column.cards.length : String(visible.length));
+    header.append(status, title, count, actions);
+    section.setAttribute('aria-label', column.title);
     const lane = node('div', 'board-lane');
     lane.dataset.id = column.id;
     lane.setAttribute('aria-label', column.title);
     lane.setAttribute('role', 'group');
-    lane.dataset.empty = tr('暂无卡片', 'No cards');
+    lane.dataset.empty = callbacks.matches ? tr('无匹配卡片', 'No matching cards') : tr('暂无卡片', 'No cards');
     lanes.set(lane, column);
-    for (const card of column.cards) {
+    for (const card of visible) {
       const item = cardView(card, column, columns, callbacks);
       cards.set(item, card);
       lane.append(item);
     }
     section.append(header, lane);
+    if (callbacks.add) {
+      const add = button('quick-add', tr('添加卡片', 'Add card'), () => callbacks.add(column));
+      add.prepend(icon('plus'));
+      add.setAttribute('aria-label', tr('添加卡片到 ', 'Add card to ') + column.title);
+      section.append(add);
+    }
     boardRoot.append(section);
   }
   disposeDrag = enableDrag(boardRoot, lanes, cards, callbacks.drop);

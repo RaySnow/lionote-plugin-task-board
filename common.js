@@ -1,11 +1,26 @@
-const $ = id => document.getElementById(id);
-const tr = (zh, en) => document.documentElement.lang.startsWith('zh') ? zh : en;
-const uid = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
-const ctl = (tag, text) => Object.assign(document.createElement(tag), {textContent: text});
+import { icon } from './icons.js';
 
-function action(parent, label, fn) {
-  const button = ctl('button', label);
+const $ = id => document.getElementById(id);
+const tr = (zh, en) => /^en(?:[-_]|$)/i.test(document.documentElement.lang) ? en : zh;
+
+// 旧列没有状态字段。仅在渲染和编辑时推断，保留原数据与用户自定义列名。
+export function columnStatus(column) {
+  if (['todo', 'doing', 'done'].includes(column.status)) return column.status;
+  const name = column.title.trim().toLowerCase();
+  if (name === '完成' || name === '已完成' || name === 'done') return 'done';
+  if (name === '进行中' || name === 'in progress') return 'doing';
+  return 'todo';
+}
+const uid = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+const ctl = (tag, text = '') => Object.assign(document.createElement(tag), {textContent: text});
+
+function action(parent, label, fn, symbol, style = '') {
+  const button = ctl('button', style === 'icon-button' ? '' : label);
   button.type = 'button';
+  button.className = style;
+  if (symbol) button.prepend(icon(symbol));
+  button.title = label;
+  button.setAttribute('aria-label', label);
   button.onclick = () => Promise.resolve().then(fn).catch(report);
   parent.append(button);
   return button;
@@ -20,90 +35,168 @@ function select(parent, label, options, value, change) {
   input.setAttribute('aria-label', label);
   for (const [id, name] of options) input.add(new Option(name, id));
   input.value = value ?? '';
-  input.onchange = () => Promise.resolve().then(() => change(input.value)).catch(report);
+  if (change) input.onchange = () => Promise.resolve().then(() => change(input.value)).catch(report);
   parent.append(input);
   return input;
 }
 
+// 菜单独立于可滚动的工具栏。关闭时解绑监听，避免重绘后留下失效的浮层。
+let dismiss;
+function popover(parent, label, symbol, populate, style = 'icon-button') {
+  const trigger = action(parent, label, () => {
+    if (trigger.getAttribute('aria-expanded') === 'true') return dismiss();
+    dismiss?.();
+    const panel = ctl('div');
+    panel.className = 'popover';
+    panel.setAttribute('role', 'group');
+    panel.setAttribute('aria-label', label);
+    const listeners = new AbortController();
+    const options = {signal: listeners.signal};
+    dismiss = () => {
+      listeners.abort();
+      panel.remove();
+      trigger.setAttribute('aria-expanded', 'false');
+      dismiss = null;
+      if (trigger.isConnected) trigger.focus({preventScroll: true});
+    };
+    populate(panel, dismiss);
+    document.body.append(panel);
+    trigger.setAttribute('aria-expanded', 'true');
+    const rect = trigger.getBoundingClientRect();
+    const left = Math.min(rect.right - panel.offsetWidth, innerWidth - panel.offsetWidth - 8);
+    const top = Math.min(rect.bottom + 6, innerHeight - panel.offsetHeight - 8);
+    panel.style.left = Math.max(8, left) + 'px';
+    panel.style.top = Math.max(8, top) + 'px';
+    const outside = event => {
+      if (!panel.contains(event.target) && !trigger.contains(event.target)) dismiss();
+    };
+    document.addEventListener('pointerdown', outside, options);
+    document.addEventListener('focusin', outside, options);
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        dismiss();
+      }
+    }, options);
+    window.addEventListener('resize', dismiss, options);
+    panel.querySelector('button, select')?.focus();
+  }, symbol, style);
+  trigger.setAttribute('aria-expanded', 'false');
+  return trigger;
+}
+
 // 保持原对话框直到异步操作结束。返回 false 或出错时，输入、选择和焦点仍在原处。
-function form(title, fields, submit) {
+function form(title, fields, submit, {extra, remove, description, danger} = {}) {
   return new Promise(resolve => {
-    const modal = document.createElement('dialog');
-    const body = document.createElement('form');
+    const modal = ctl('dialog');
+    const body = ctl('form');
     modal.append(body);
-    document.body.append(modal);
     const heading = ctl('h2', title);
     heading.id = uid();
     modal.setAttribute('aria-labelledby', heading.id);
     body.append(heading);
+    if (description) body.append(ctl('p', description));
     const inputs = {};
-    for (const field of fields) {
+    function appendField(parent, field) {
       const label = ctl('label', field.label);
       const input = field.options
-        ? select(label, field.label, field.options, field.value, () => {})
-        : document.createElement(field.type === 'textarea' ? 'textarea' : 'input');
+        ? select(label, field.label, field.options, field.value)
+        : ctl(field.type === 'textarea' ? 'textarea' : 'input');
       if (!field.options) {
+        if (field.type === 'date') {
+          input.type = 'date';
+          input.max = '9999-12-31';
+        }
+        input.placeholder = field.placeholder ?? '';
         input.value = field.value ?? '';
         label.append(input);
       }
       input.required = !!field.required;
       inputs[field.key] = input;
-      body.append(label);
+      parent.append(label);
     }
-    const warning = ctl('p', '');
+    for (const field of fields) {
+      if (Array.isArray(field)) {
+        const row = ctl('div');
+        row.className = 'field-row';
+        for (const item of field) appendField(row, item);
+        body.append(row);
+      } else appendField(body, field);
+    }
+
+    const warning = ctl('p');
     warning.setAttribute('role', 'alert');
     warning.hidden = true;
-    const footer = ctl('footer', '');
-    body.append(warning, footer);
-    action(footer, tr('取消', 'Cancel'), () => modal.close());
-    const ok = ctl('button', tr('确定', 'OK'));
-    ok.type = 'button';
-    footer.append(ok);
+    const footer = ctl('footer');
     let result = null;
-    // 防止等待宿主选择笔记时，按 Esc 关闭或重复提交。
-    modal.oncancel = event => {
-      if (body.inert) event.preventDefault();
-    };
-    // 宿主只允许脚本，显式处理确认键，避免触发沙箱禁止的原生表单提交。
-    body.onsubmit = event => event.preventDefault();
-    body.onkeydown = event => {
-      if (event.key === 'Enter' && !event.isComposing && event.target.tagName === 'INPUT') {
-        event.preventDefault();
-        ok.click();
-      }
-    };
-    ok.onclick = async () => {
+    function warn(text) {
+      warning.textContent = text;
+      warning.hidden = false;
+    }
+    async function run(operation) {
       if (body.inert) return;
       warning.hidden = true;
-      for (const input of Object.values(inputs)) {
-        if (input.required && !input.value.trim()) {
-          warning.textContent = tr('请填写内容，不能只输入空格。', 'Enter a value other than spaces.');
-          warning.hidden = false;
-          input.focus();
-          return;
-        }
-      }
-      const values = Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, input.value]));
       const focus = document.activeElement;
       body.inert = true;
       try {
+        await operation();
+      } catch (error) {
+        warn(error?.message || String(error));
+      } finally {
+        body.inert = false;
+        if (modal.open) {
+          if (body.contains(focus)) focus.focus();
+          else body.querySelector('input, button')?.focus();
+        }
+      }
+    }
+
+    extra?.(body, run);
+    body.append(warning, footer);
+    if (remove) {
+      action(footer, tr('删除卡片', 'Delete card'), () => run(async () => {
+        if (await remove()) modal.close();
+      }), 'trash', 'danger');
+    }
+    action(footer, tr('取消', 'Cancel'), () => modal.close());
+    const ok = action(footer, tr('确定', 'OK'), () => {
+      for (const input of Object.values(inputs)) {
+        if (input.required && !input.value.trim()) {
+          warn(tr('请填写内容，不能只输入空格。', 'Enter a value other than spaces.'));
+          input.focus();
+          return;
+        }
+        if (!input.reportValidity()) return;
+      }
+      const values = Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, input.value]));
+      return run(async () => {
         if (submit && await submit(values) === false) return;
         result = values;
         modal.close();
-      } catch (error) {
-        warning.textContent = error?.message || String(error);
-        warning.hidden = false;
-      } finally {
-        body.inert = false;
-        if (modal.open) focus?.focus();
+      });
+    }, danger ? 'trash' : 'check', danger ? 'danger' : 'primary');
+
+    modal.oncancel = event => {
+      if (body.inert) event.preventDefault();
+    };
+    // 宿主只允许脚本，显式处理确认键，避免触发表单提交。
+    body.onsubmit = event => event.preventDefault();
+    body.onkeydown = event => {
+      if (event.isComposing || event.key !== 'Enter') return;
+      if (event.target.type === 'text' || event.ctrlKey || event.metaKey) {
+        event.preventDefault();
+        ok.click();
       }
     };
     modal.onclose = () => {
       modal.remove();
       resolve(result);
     };
+    document.body.append(modal);
     modal.showModal();
+    const first = Object.values(inputs)[0];
+    if (first?.type === 'text') first.select();
   });
 }
 
-export { $, action, form, report, select, tr, uid };
+export { $, action, ctl, form, popover, report, select, tr, uid };
