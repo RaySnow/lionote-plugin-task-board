@@ -1,5 +1,6 @@
 // 所有图形共用 24 单位画布。路径仅来自本地常量，颜色跟随控件。
 const paths = {
+  circle: 'M21 12A9 9 0 1 1 3 12A9 9 0 1 1 21 12',
   board: 'M5 3.5H19Q21 3.5 21 5.5V18.5Q21 20.5 19 20.5H5Q3 20.5 3 18.5V5.5Q3 3.5 5 3.5ZM9 4V20M15 4V20',
   plus: 'M5 12H19M12 5V19',
   more: 'M5 12h.2M12 12h.2M19 12h.2',
@@ -21,12 +22,8 @@ const paths = {
   right: 'M4 12H20L13 5M20 12L13 19',
   alert: 'M12 8V13M12 17V17.2M21.5 12A9.5 9.5 0 1 1 2.5 12A9.5 9.5 0 1 1 21.5 12',
   grip: 'M8 5h.2M8 12h.2M8 19h.2M16 5h.2M16 12h.2M16 19h.2',
-  high: 'M5 18V14M12 18V9M19 18V4',
-  medium: 'M5 18V14M12 18V9M19 18V17.9',
-  low: 'M5 18V14M12 18V17.9M19 18V17.9',
-  circle: 'M21 12A9 9 0 1 1 3 12A9 9 0 1 1 21 12',
   progress: 'M21 12A9 9 0 1 1 3 12A9 9 0 1 1 21 12Z',
-  done: 'M21 12A9 9 0 1 1 3 12A9 9 0 1 1 21 12M8 12L11 15L16 9',
+  done: 'M8 12L11 15L16 9',
   folder: 'M3 7Q3 5 5 5H10L12 8H19Q21 8 21 10V18Q21 20 19 20H5Q3 20 3 18Z',
   arrow: 'M6 18L18 6M7 6H18V17',
   save: 'M4 4H16L20 8V20H4ZM8 4V10H15V4M8 20V14H16V20',
@@ -41,11 +38,11 @@ export function icon(name, size = 16) {
   svg.setAttribute('aria-hidden', 'true');
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', ['more', 'grip', 'high', 'medium', 'low'].includes(name) ? '3.5' : '1.9');
+  svg.setAttribute('stroke-width', ['more', 'grip'].includes(name) ? '3.5' : '1.9');
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
   const path = document.createElementNS(ns, 'path');
-  path.setAttribute('d', paths[name]);
+  path.setAttribute('d', name === 'done' ? paths.circle : paths[name]);
   if (name === 'progress') {
     const half = document.createElementNS(ns, 'path');
     half.setAttribute('d', 'M12 6A6 6 0 0 1 12 18Z');
@@ -53,6 +50,21 @@ export function icon(name, size = 16) {
     half.setAttribute('stroke', 'none');
     svg.append(half);
   }
+  if (name === 'done') {
+    path.setAttribute('fill', 'currentColor');
+    const tick = document.createElementNS(ns, 'path');
+    tick.setAttribute('d', paths.done);
+    tick.setAttribute('stroke', 'var(--paper)');
+    svg.append(path, tick);
+    return svg;
+  }
   svg.append(path);
   return svg;
+}
+
+// 设计稿中的书本图标，路径和颜色全部为固定常量。
+export function bookIcon() {
+  const template = document.createElement('template');
+  template.innerHTML = '<svg viewBox="0 0 36 36" width="17" height="17" fill="none" aria-hidden="true"><path d="m3 24 12-5 17 4v5l-13 6-16-5z" fill="#277568"/><path d="m5 24 14 4 11-4v3l-11 5-14-4z" fill="#d9eee6"/><path d="m3 23 12-5 17 4-13 6z" fill="#54ae96"/><path d="m5 18 12-5 14 3v5l-12 5-14-4z" fill="#3566ab"/><path d="m6 18 13 4 10-5v3l-10 4-13-3Z" fill="#e4f0fa"/><path d="m5 17 12-5 14 4-12 6Z" fill="#70a4e4"/><path d="M4 10q7-1 13 4 6-6 14-6v8q-7 0-14 5-6-4-13-4z" fill="#c69248"/><path d="M5 8q6 0 12 5v6q-5-4-12-4zm12 5q6-6 13-7v8q-7 0-13 5z" fill="#fff4ce" stroke="#c69248" stroke-width=".9" stroke-linejoin="round"/><path d="M18 12q0-6 5-9" stroke="#478765" stroke-width="1.3"/><path d="M18 10Q10 10 10 3q8 0 8 7Z" fill="#74b982"/><path d="M20 7Q21 1 29 1q-2 6-9 6Z" fill="#399875"/><path d="M10 14v6l2-1 1.5 2v-6Z" fill="#e88a53"/></svg>';
+  return template.content.firstElementChild;
 }

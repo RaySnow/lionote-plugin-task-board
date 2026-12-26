@@ -25,6 +25,7 @@ const html = `<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="lionote-page-layout" content="inline-title">
   <title>项目看板</title>
   <style>${styles}</style>
 </head>

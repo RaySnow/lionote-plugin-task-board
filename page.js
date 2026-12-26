@@ -1,6 +1,6 @@
 import { clearBoard, renderBoard } from './board.js';
 import { $, action, columnStatus, ctl, form, popover, report, select, tr, uid } from './common.js';
-import { icon } from './icons.js';
+import { bookIcon, icon } from './icons.js';
 
 const maxTitleBatch = 200;
 const maxBytes = 4 * 1024 * 1024;
@@ -408,6 +408,14 @@ function columnHeader(element, column) {
 }
 
 function boardMenu(panel, close, board) {
+  action(panel, tr('添加列', 'Add list'), () => {
+    close();
+    return editColumn(null);
+  }, 'columns');
+  action(panel, tr('新建看板', 'New board'), () => {
+    close();
+    return editBoard(null);
+  }, 'plus');
   action(panel, tr('重命名看板', 'Rename board'), () => {
     close();
     return editBoard(board);
@@ -443,12 +451,39 @@ function matches(card) {
     .some(text => text?.toLowerCase().includes(query));
 }
 
+function boardProgress(columns) {
+  let total = 0;
+  let completed = 0;
+  for (const column of columns) {
+    total += column.cards.length;
+    if (columnStatus(column) === 'done') completed += column.cards.length;
+  }
+  const progress = ctl('span');
+  progress.className = 'board-progress';
+  const meter = ctl('span');
+  meter.setAttribute('aria-hidden', 'true');
+  const segments = Math.min(total, 12);
+  const filled = total ? Math.round(segments * completed / total) : 0;
+  for (let index = 0; index < segments; index++) {
+    const segment = ctl('i');
+    if (index < filled) segment.className = 'complete';
+    meter.append(segment);
+  }
+  progress.title = tr('已完成 ' + completed + ' 张，共 ' + total + ' 张', completed + ' of ' + total + ' cards completed');
+  progress.setAttribute('role', 'img');
+  progress.setAttribute('aria-label', progress.title);
+  progress.append(meter, completed + ' / ' + total);
+  return progress;
+}
+
 function toolbar(bar, boards, board) {
   const picker = ctl('div');
   picker.className = 'board-picker';
-  picker.append(icon('board', 20));
-  select(picker, tr('选择看板', 'Select board'), boards.map(item => [item.id, item.title]), board.id, switchBoard);
-  action(picker, tr('新建看板', 'New board'), () => editBoard(null), 'plus', 'icon-button');
+  picker.append(bookIcon());
+  const boardSelect = select(picker, tr('选择看板', 'Select board'),
+    boards.map(item => [item.id, item.title]), board.id, switchBoard);
+  boardSelect.title = board.title;
+  picker.append(boardProgress(board.columns));
 
   const actions = ctl('div');
   actions.className = 'toolbar-actions';
@@ -460,8 +495,32 @@ function toolbar(bar, boards, board) {
   search.placeholder = tr('搜索卡片', 'Search cards');
   search.setAttribute('aria-label', search.placeholder);
   search.value = query;
-  box.append(icon('search'), search);
+  const expand = action(actions, search.placeholder, () => showSearch(true), 'search', 'icon-button');
+  box.id = 'search-box';
+  expand.setAttribute('aria-controls', box.id);
+  box.append(icon('search', 14), search);
+  action(box, tr('收起搜索', 'Close search'), () => showSearch(false), 'close', 'icon-button');
   actions.append(box);
+  function toggleSearchControls(open) {
+    expand.hidden = open;
+    expand.setAttribute('aria-expanded', String(open));
+    box.hidden = !open;
+  }
+  function showSearch(open) {
+    toggleSearchControls(open);
+    if (open) return search.focus();
+    if (search.value) {
+      search.value = query = '';
+      update();
+    }
+    expand.focus();
+  }
+  search.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      showSearch(false);
+    }
+  });
 
   const tags = new Set();
   for (const column of board.columns) {
@@ -493,9 +552,8 @@ function toolbar(bar, boards, board) {
     clearFilters();
     search.value = '';
     update();
-    search.focus();
-  }, 'close');
-  action(actions, tr('添加列', 'Add list'), () => editColumn(null), 'plus', 'primary');
+    (box.hidden ? filter : search).focus();
+  }, 'close', 'icon-button');
   popover(actions, tr('更多操作', 'More actions'), 'more', (panel, close) => boardMenu(panel, close, board));
 
   function updateControls() {
@@ -515,6 +573,7 @@ function toolbar(bar, boards, board) {
     update();
   };
   updateControls();
+  toggleSearchControls(Boolean(query));
 }
 
 function emptyState(content) {
@@ -567,9 +626,9 @@ function render() {
 function draw(board) {
   renderBoard(board.columns, {
     matches: !pendingSave && (query || priorityFilter || tagFilter) ? matches : null,
-    add: column => editCard(column),
     click: (card, column) => editCard(column, card),
     drop: move,
+    add: column => editCard(column),
     header: columnHeader,
     noteLink(card) {
       if (!noteTitles.has(card.noteId)) return null;

@@ -105,6 +105,10 @@ function renderTags(tags) {
   for (const tag of tags.slice(0, 3)) {
     const badge = node('span', 'card-tag', tag);
     badge.title = tag;
+    // 只按标签自身分配色调，换列或筛选后保持一致。
+    let hash = 0;
+    for (const char of tag) hash = (hash * 33 + char.codePointAt(0)) >>> 0;
+    badge.dataset.tone = ['blue', 'green', 'violet', 'gold', 'slate'][hash % 5];
     group.append(badge);
   }
   if (tags.length > 3) {
@@ -121,19 +125,20 @@ function dueDate(due, completed) {
     String(date.getDate()).padStart(2, '0')].join('-');
   const value = node('span', 'due');
   value.dataset.due = due;
-  let label = due;
+  const [year, month, day] = due.split('-');
+  const sameYear = year === today.slice(0, 4);
+  let label = tr((sameYear ? '' : year + '年') + Number(month) + '月' + Number(day) + '日',
+    sameYear ? due.slice(5) : due);
   if (!completed && due === today) {
     value.classList.add('today');
     label = tr('今天', 'Today');
   } else if (!completed && due < today) {
     value.classList.add('overdue');
-    label = tr('逾期 ', 'Overdue ') + due.slice(5);
-    if (due.slice(0, 4) !== today.slice(0, 4)) label = tr('逾期 ', 'Overdue ') + due;
-  } else if (due.slice(0, 4) === today.slice(0, 4)) {
-    label = due.slice(5);
+    label = tr('逾期 ', 'Overdue ') + label;
   }
   value.title = tr('截止日期 ', 'Due ') + due;
-  value.append(icon('calendar', 14), label);
+  value.setAttribute('aria-label', label + ' ' + value.title);
+  value.append(icon('calendar', 13), label);
   return value;
 }
 
@@ -157,10 +162,13 @@ function cardView(card, column, columns, {click, drop, noteLink}) {
   const meta = node('span', 'card-meta');
   if (Array.isArray(card.tags) && card.tags.length) meta.append(renderTags(card.tags));
   if (priority.has(card.priority)) {
-    const level = node('span', 'priority', priority.get(card.priority));
+    const level = node('span', 'priority');
     level.dataset.priority = card.priority;
-    level.prepend(icon(card.priority, 14));
-    meta.append(level);
+    level.title = priority.get(card.priority);
+    level.setAttribute('role', 'img');
+    level.setAttribute('aria-label', level.title);
+    level.append(icon('flag', 15));
+    edit.append(level);
   }
   if (card.due) meta.append(dueDate(card.due, columnStatus(column) === 'done'));
   if (meta.childElementCount) edit.append(meta);
@@ -220,7 +228,7 @@ function enableDrag(root, lanes, cards, drop) {
 
   function insertionPoint(target, pointerY) {
     for (const item of target.children) {
-      if (item === source) continue;
+      if (item === source || !cards.has(item)) continue;
       const rect = item.getBoundingClientRect();
       if (pointerY < rect.top + rect.height / 2) return item;
     }
@@ -365,12 +373,12 @@ export function renderBoard(columns, callbacks) {
       lane.append(item);
     }
     section.append(header, lane);
-    if (callbacks.add) {
+    if (callbacks.add && !column.cards.length && !callbacks.matches) {
       const add = button('quick-add', tr('添加卡片', 'Add card'), () => callbacks.add(column));
       add.prepend(icon('plus'));
       add.title = tr('添加卡片到 ', 'Add card to ') + column.title;
       add.setAttribute('aria-label', add.title);
-      section.append(add);
+      lane.append(add);
     }
     boardRoot.append(section);
   }

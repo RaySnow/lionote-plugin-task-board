@@ -205,7 +205,7 @@ try {
   }
 
   const page = await createWindow();
-  async function open(page, readyButton = '新建看板', initialTheme = theme) {
+  async function open(page, readyButton = '更多操作', initialTheme = theme) {
     await page.goto('data:text/html;base64,' + Buffer.from(host).toString('base64'));
     await page.evaluate(({ html, theme }) => {
       window.flutter_inappwebview = { callHandler: window.invoke };
@@ -213,6 +213,7 @@ try {
     }, { html: pageHtml, theme: initialTheme });
     const frame = page.frameLocator('iframe');
     await button(frame, readyButton).waitFor();
+    assert.equal(await frame.locator('head meta[name="lionote-page-layout"]').getAttribute('content'), 'inline-title');
     return frame;
   }
 
@@ -292,7 +293,7 @@ try {
   assert.equal(method('storage.write').length, 0);
   await frame.getByLabel('名称', { exact: true }).fill('首个看板');
   await button(frame, '确定').click();
-  await lane(frame, 2).waitFor();
+  await lane(frame, 2).locator('.quick-add').waitFor();
   assert.deepEqual(storage.boards[0].columns.map(column => column.cards), [[], [], []]);
   assert.deepEqual(storage.boards[0].columns.map(column => column.status), ['todo', 'doing', 'done']);
 
@@ -335,10 +336,10 @@ try {
   await frame.getByRole('link', { name: '第二批笔记标题', exact: true }).waitFor();
   assert.equal(await frame.getByLabel('选择看板').inputValue(), largeBoard.id);
 
-  await button(frame, '新建看板').click();
+  await boardAction(frame, '新建看板');
   await frame.getByLabel('名称', { exact: true }).fill('发布 <2026>');
   await button(frame, '确定').click();
-  await lane(frame, 2).waitFor();
+  await lane(frame, 2).locator('.quick-add').waitFor();
   const storedWithNewBoard = structuredClone(storage);
   assert.equal(storedWithNewBoard.boards.at(-1).title, '发布 <2026>');
   const beforeWrite = method('storage.write').length;
@@ -383,6 +384,7 @@ try {
   const firstTitle = lane(frame, 0).locator('.board-card strong').first();
   await firstTitle.filter({ hasText: '排序乙' }).waitFor();
   assert.deepEqual(storage.boards.at(-1).columns[0].cards.map(card => card.title), ['排序乙', '排序甲']);
+  await cardWithTitle(frame, '排序乙').hover();
   await button(frame, '移动卡片 排序乙').click();
   await frame.getByLabel('目标列').selectOption({ index: 2 });
   await button(frame, '移动').click();
@@ -606,9 +608,17 @@ try {
   await cardWithTitle(frame, '末尾项').locator('.priority[data-priority="medium"]').waitFor();
   const search = frame.getByRole('searchbox', { name: '搜索卡片' });
   const beforeFilters = method('storage.write').length;
+  assert.equal(await search.isVisible(), false);
+  await button(frame, '搜索卡片').click();
+  assert.ok(await search.evaluate(el => el === document.activeElement));
   await search.fill('改名后的原关联');
   await cardWithTitle(frame, '旧卡片').waitFor();
   assert.equal(await frame.locator('.board-card').count(), 1);
+  await search.press('Escape');
+  await search.waitFor({ state: 'hidden' });
+  assert.equal(await frame.locator('.board-card').count(), 3);
+  await button(frame, '搜索卡片').click();
+  assert.equal(await search.inputValue(), '');
   await search.fill('保留说明');
   await cardWithTitle(frame, '旧卡片').waitFor();
   assert.equal(await frame.locator('.board-card').count(), 1);
@@ -641,6 +651,7 @@ try {
   assert.deepEqual(storage.boards[0].columns[0].cards.map(card => card.title), ['末尾项', '旧卡片', '隐藏项']);
   await dragCard(frame, '旧卡片', 1);
   await cardWithTitle(lane(frame, 1), '旧卡片').waitFor();
+  assert.equal((await frame.locator('.board-progress').innerText()).replace(/\s/g, ''), '1/3');
   assert.deepEqual(storage.boards[0].columns[1].cards, [enriched]);
   // 旧列未记录状态，按标题识别。移动到完成列只改变展示，保存的截止日期仍在。
   assert.equal(await column(frame, 1).getAttribute('data-status'), 'done');
@@ -706,7 +717,7 @@ try {
   await field(frame, '名称').fill('重命名项目');
   await field(frame, '名称').press('Enter');
   await frame.getByRole('option', { name: '重命名项目' }).waitFor({ state: 'attached' });
-  await button(frame, '添加列').click();
+  await boardAction(frame, '添加列');
   await field(frame, '名称').fill('临时列');
   await button(frame, '确定').click();
   await column(frame, 1).getByText('临时列', { exact: true }).waitFor();
@@ -732,6 +743,9 @@ try {
   frame = await open(page);
   await column(frame, 2).getByText('待复核', { exact: true }).waitFor();
   assert.equal(await column(frame, 2).getAttribute('data-status'), 'doing');
+  await column(frame, 2).locator('.quick-add').click();
+  assert.equal(await field(frame, '所在列').inputValue(), storage.boards[0].columns[2].id);
+  await button(frame, '取消').click();
   assert.equal(storage.boards[0].columns[2].status, 'doing');
   await button(column(frame, 2), '列操作').click();
   assert.equal(await button(frame, '向右移动').count(), 0);
@@ -759,13 +773,21 @@ try {
   assert.deepEqual(storage.boards, otherBoards);
 
   await page.setViewportSize({ width: 380, height: 640 });
-  frame = await open(page, 'New board', { ...theme, lang: 'en-US', mode: 'dark', css: {
-    ...theme.css, bg: '#151515', panel: '#323232', text: '#eeeeee', size: '18px',
+  const insets = { 'page-title-inset': '112px', 'page-close-inset': '52px', 'page-header-height': '44px' };
+  frame = await open(page, 'More actions', { ...theme, lang: 'en-US', mode: 'dark', css: {
+    ...insets, ...theme.css, bg: '#151515', panel: '#323232', text: '#eeeeee', size: '18px',
   } });
   await frame.getByLabel('Select board').selectOption({ label: '发布 <2026>' });
+  await button(frame, 'Search cards').click();
   await frame.getByRole('searchbox', { name: 'Search cards' }).waitFor();
+  assert.ok(await frame.locator('.board-picker').evaluate(el => el.getBoundingClientRect().left >= 112));
   assert.ok(await frame.locator('#board').evaluate(el => el.scrollWidth > el.clientWidth));
   assert.ok(await frame.locator('html').evaluate(el => el.scrollWidth <= el.clientWidth));
+  await button(frame, 'Close search').click();
+  await button(frame, 'More actions').click();
+  await button(frame, 'Add list').waitFor();
+  await button(frame, 'New board').waitFor();
+  await page.keyboard.press('Escape');
   await cardWithTitle(frame, firstWindowCard).click();
   await field(frame, 'Priority').waitFor();
   assert.ok(await frame.getByRole('dialog').evaluate(el => {
@@ -776,27 +798,48 @@ try {
 
   // 用真实宿主的配色和字号检查默认桌面密度。大字模式独立检查缩放和滚动。
   const light = { ...theme, css: {
+    ...insets,
     bg: '#ffffff', panel: '#fafafa', text: '#000000', accent: '#000000', border: '#f5f4f1', size: '16px', font: 'system-ui',
   } };
   const dark = { ...theme, mode: 'dark', css: {
     ...light.css, bg: '#202020', panel: '#212121', text: '#d1d1d1', accent: '#448aff', border: '#343434',
   } };
   await page.setViewportSize({ width: 950, height: 634 });
+  const today = await frame.locator('body').evaluate(() => new Date().toLocaleDateString('sv-SE'));
   const sample = {
     id: 'sample', title: '核对发布说明', details: '补充两张截图', noteId: null,
     priority: 'high', due: '2024-02-29', tags: ['设计', '测试'],
   };
   storage = { version: 1, boards: [{
     id: 'layout', title: '发布计划', columns: [
-      { id: 'todo', title: '待做', cards: [sample, { id: 'next-card', title: '提交审核' }] },
+      { id: 'todo', title: '待做', cards: [sample, { id: 'next-card', title: '提交审核', due: today }] },
       { id: 'doing', title: '进行中', cards: [] },
       { id: 'done', title: '完成', cards: [] },
     ],
   }] };
   storageRevision++;
-  frame = await open(page, '新建看板', light);
+  frame = await open(page, '更多操作', light);
   const sampleCard = cardWithTitle(frame, sample.title);
   await sampleCard.waitFor();
+  assert.equal(await sampleCard.locator('.priority').getAttribute('title'), '高优先级');
+  await sampleCard.locator('.priority svg').waitFor();
+  assert.equal(await sampleCard.locator('.due').getAttribute('title'), '截止日期 ' + sample.due);
+  assert.match(await sampleCard.locator('.due.overdue').innerText(), /逾期.*2024.*2月29日/);
+  assert.equal((await frame.locator('.due.today').innerText()).trim(), '今天');
+  assert.equal(await frame.locator('.quick-add').count(), 2, '空列保留快速添加入口');
+  assert.equal(await column(frame, 0).locator('.quick-add').count(), 0);
+  assert.equal(await button(frame, '新建看板').count(), 0);
+  assert.equal(await button(frame, '添加列').count(), 0);
+  const moveButton = button(frame, '移动卡片 ' + sample.title);
+  const opacity = () => moveButton.evaluate(el => Number(getComputedStyle(el).opacity));
+  await page.mouse.move(1, 1);
+  assert.equal(await opacity(), 0);
+  await sampleCard.hover();
+  assert.equal(await opacity(), 1);
+  await page.mouse.move(1, 1);
+  await sampleCard.press('Tab');
+  assert.ok(await moveButton.evaluate(el => el === document.activeElement));
+  assert.equal(await opacity(), 1);
   const layout = await frame.locator('body').evaluate(body => {
     const first = selector => body.querySelector(selector);
     const rect = selector => first(selector).getBoundingClientRect();
@@ -809,6 +852,13 @@ try {
       card: rect('.board-item').height,
       gap: cards[1].getBoundingClientRect().top - cards[0].getBoundingClientRect().bottom,
       radius: parseFloat(getComputedStyle(cards[0]).borderTopLeftRadius),
+      boardName: font('.board-picker select'),
+      heading: font('.board-header strong'),
+      weights: ['.board-picker select', '.board-header strong', '.board-card strong']
+        .map(selector => getComputedStyle(first(selector)).fontWeight),
+      pickerLeft: rect('.board-picker').left,
+      actionsRight: rect('.toolbar-actions').right,
+      columnGap: body.querySelectorAll('.board-column')[1].getBoundingClientRect().left - rect('.board-column').right,
       title: font('.board-card strong'),
       details: font('.board-card small'),
       tags: font('.card-tag'),
@@ -826,12 +876,15 @@ try {
   const within = (name, value, min, max) => assert.ok(value >= min && value <= max,
     `${name} 实测 ${value}px，预期 ${min}～${max}px`);
   assert.deepEqual(layout.viewport, [950, 634]);
-  within('工具栏', layout.toolbar, 39, 45);
-  within('列头', layout.header, 29, 35);
-  within('卡片', layout.card, 55, 100);
+  assert.ok(layout.pickerLeft >= 112 && layout.actionsRight <= 950 - 52, '工具栏应避开页面标题和关闭键');
+  within('工具栏', layout.toolbar, 44, 52);
+  within('列头含内边距', layout.header, 30, 34);
+  within('列间距', layout.columnGap, 11.9, 12.1);
+  within('卡片', layout.card, 55, 106);
   within('卡片间距', layout.gap, 5.9, 8.1);
-  within('卡片圆角', layout.radius, 1, 8);
-  within('卡片标题', layout.title, 13, 14.1);
+  within('卡片圆角', layout.radius, 4, 6);
+  assert.deepEqual(layout.weights, ['400', '500', '500']);
+  assert.deepEqual([layout.boardName, layout.heading, layout.title], [14, 13, 13]);
   for (const name of ['details', 'tags', 'due', 'priority']) within(name, layout[name], 11, 13);
   within('编辑框宽度', dialogSize.width, 459, 501);
   within('编辑框高度', dialogSize.height, 399, 461);
@@ -866,8 +919,11 @@ try {
   async function inspectTheme(nextTheme, editing = false) {
     await page.evaluate(data => window.applyPluginTheme(data), nextTheme);
     if (editing) await field(frame, '标题').press('Tab');
-    else await frame.getByRole('searchbox').press('Tab');
-    const primary = button(frame, editing ? '确定' : '添加列');
+    else {
+      await button(frame, '筛选').click();
+      await frame.getByLabel('标签', { exact: true }).press('Tab');
+    }
+    const primary = button(frame, editing ? '确定' : '完成');
     await page.mouse.move(1, 1);
     async function measure(state) {
       const result = await frame.locator('body').evaluate(async (body, { theme, editing }) => {
@@ -896,21 +952,23 @@ try {
           return (Math.max(x, y) + .05) / (Math.min(x, y) + .05);
         }
         const css = selector => getComputedStyle(body.querySelector(selector));
-        const button = css(editing ? 'dialog button[aria-label="确定"]' : '#toolbar button[aria-label="添加列"]');
+        const button = css(editing ? 'dialog button[aria-label="确定"]' : '.popover button[aria-label="完成"]');
         const paper = (editing ? css('dialog') : getComputedStyle(body)).backgroundColor;
         const card = css('.board-item').backgroundColor;
         const title = css('.board-card strong');
         const details = css('.board-card small');
         const keyboard = getComputedStyle(document.activeElement);
         const count = css('.board-count');
+        const columns = [...body.querySelectorAll('.board-header')].map(header =>
+          rgb(getComputedStyle(header).backgroundColor));
         return {
           primary: rgb(button.backgroundColor),
           expected: rgb(theme.css.accent),
           background: rgb(paper),
           expectedBackground: rgb(theme.css.bg),
-          column: rgb(css('.board-header').backgroundColor),
+          columns,
           ink: rgb(title.color),
-          expectedInk: rgb(theme.css.text),
+          inkSource: rgb(theme.css.text),
           focus: rgb(keyboard.outlineColor),
           outline: parseFloat(keyboard.outlineWidth),
           size: parseFloat(title.fontSize),
@@ -919,13 +977,17 @@ try {
             contrast(title.color, card),
             contrast(details.color, card),
             contrast(count.color, css('.board-header').backgroundColor),
+            contrast(css('.board-picker select').color, getComputedStyle(body).backgroundColor),
+            contrast(css('.board-header strong').color, css('.board-header').backgroundColor),
+            contrast(css('.due').color, card),
+            contrast(css('.card-tag').color, css('.card-tag').backgroundColor),
           ],
           gradient: [...body.querySelectorAll('button, svg, header, .board-item')]
             .some(el => getComputedStyle(el).backgroundImage.includes('gradient(')),
         };
       }, { theme: nextTheme, editing });
       assert.ok(result.contrast.every(value => value >= 4.5),
-        `${nextTheme.mode} ${editing ? '确定' : '添加列'} ${state}，主按钮、标题、说明和列计数对比度 ${result.contrast}`);
+        `${nextTheme.mode} ${editing ? '确定' : '完成'} ${state}，主按钮、标题、说明、计数、看板、列名、日期、标签对比度 ${result.contrast}`);
       return result;
     }
     const result = await measure('默认');
@@ -933,9 +995,11 @@ try {
       '标题字号', result.size, '最低对比度', Math.min(...result.contrast).toFixed(2));
     assert.equal(result.gradient, false);
     assert.deepEqual(result.background, result.expectedBackground);
-    assert.ok(result.column.every((channel, index) => Math.abs(channel - result.background[index]) < 40),
+    assert.equal(new Set(result.columns.map(rgb => rgb.join())).size, 3, '三种列状态应有不同的浅色背景');
+    assert.ok(result.columns.every(column => column.every((channel, index) => Math.abs(channel - result.background[index]) < 40)),
       '列头背景应跟随宿主底色，护眼模式下避免深色面板占据整列');
-    assert.deepEqual(result.ink, result.expectedInk);
+    assert.ok(result.ink.every((channel, i) => Math.abs(channel - result.background[i]) <
+      Math.abs(result.inkSource[i] - result.background[i])), '标题文字应比宿主正文更接近页面底色');
     assert.deepEqual(result.primary, result.expected);
     assert.deepEqual(result.focus, result.expected);
     assert.ok(result.outline > 0, '键盘焦点必须可见');
@@ -947,6 +1011,7 @@ try {
     await primary.focus();
     assert.ok(await primary.evaluate(el => el === document.activeElement));
     await measure('聚焦');
+    if (!editing) await page.keyboard.press('Escape');
     return result;
   }
   const eyes = { ...light, css: { ...light.css, bg: '#faf3e2', panel: '#f5ecd8', border: '#eae3cf' } };
@@ -1008,7 +1073,7 @@ try {
   assert.deepEqual([...new Set(calls.map(call => call.method))].sort(), [...manifest.permissions].sort());
   assert.deepEqual(browserErrors, []);
   assert.deepEqual(httpRequests, []);
-  console.log('通过：旧数据兼容、看板列卡片增删改、优先级和日期标签、搜索与组合筛选、筛选下排序和跨列拖动、移动对话框、4 MiB 边界、失败重试与双窗口冲突、重读失败恢复、206 篇笔记标题去重分批、选择取消与失败、打开与撤销授权、重开、深色大字与英文窄屏、离线权限。');
+  console.log('通过：旧数据兼容、看板列卡片增删改、完成进度、优先级旗帜和日期标签、搜索与组合筛选、筛选下排序和跨列拖动、键盘与鼠标移动、4 MiB 边界、失败重试与双窗口冲突、重读失败恢复、206 篇笔记标题去重分批、选择取消与失败、打开与撤销授权、重开、标题避让、三色列、明暗护眼与自定义配色、深色大字与英文窄屏、离线权限。');
 } finally {
   await browser.close();
 }
